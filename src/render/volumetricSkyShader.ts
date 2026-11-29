@@ -142,6 +142,15 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
     );
   }
 
+  // Extinction, expressed once so the light march and the primary march cannot disagree.
+  //
+  // SIGMA_CLOUD is a calibrated effective coefficient, not a raw droplet-optics value -- see the
+  // long note at its use site. Both terms are per unit of packed density byte, so they carry
+  //
+  // same 4.5 g/kg cloud / 8.5 g/kg precip reference as the packer in fluidGrid.
+  const float SIGMA_CLOUD = 0.02;
+  const float SIGMA_PRECIP = 0.00019;
+
   // Samples physically synchronized cloud & precipitation density at worldPos.
   //
   // Structure cost is spent only where it is visible: a low-frequency domain warp breaks up
@@ -388,7 +397,9 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       vec4 sv = texture(uVolTex, uvw);
       // Must track the same packing references as the main extinction term below, or a cloud
       // shadows itself differently from how it scatters.
-      opticalDepth += (sv.r * 0.0055 * 0.55 + sv.g * 0.00019 * 0.6) * stepLen;
+      // Weighted below 1.0 because four widely-spaced taps integrate a much longer path than the
+      // eye ray and would otherwise over-darken every core to black.
+      opticalDepth += (sv.r * SIGMA_CLOUD * 0.55 + sv.g * SIGMA_PRECIP * 0.6) * stepLen;
     }
     opticalDepth *= cheap > 0.5 ? 2.0 : 1.0;
     // Dual-octave multiple scattering approximation (Schneider 2015) so deep clouds retain realistic internal glow
@@ -548,21 +559,37 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       float iceFrac = vol.b;
       float localFlash = vol.a;
 
-      // Extinction coefficients, derived from droplet optics rather than tuned by eye.
+      // Extinction coefficients.
       //
-      // sigma_ext = 3·LWC / (2·rho_w·r_eff), with the byte→mass mapping set by the packing
-      // references (5.0 g/kg cloud, 8.5 g/kg precip, see fluidGrid's buildPackLut). At full
-      // byte that gives sigma = 0.75 m^-1 for 10 µm cloud droplets and 0.0255 m^-1 for 0.5 mm
-      // raindrops -- a ratio of ~29:1, which is the whole reason a core goes opaque inside a
-      // single voxel while a rain shaft stays a translucent curtain you can see through.
+      // The physical formula is sigma_ext = 3*LWC / (2*rho_w*r_eff). For a real cumulus
+      // (r_eff ~ 10 um, LWC ~ 1 g/kg) that gives 0.15 /m -- an optical depth of 1 every seven
+      // metres. A 500 m voxel would then be tau = 75, and a cloud would be fully opaque inside a
+      // thousandth of its own depth. That is physically correct and completely unrenderable: it
+      // removes every gradient, and the only thing a ray-march could show is a flat white wall.
       //
-      // These were previously 0.0026 and 0.0016 against packing references of 1.4/7.0. When
-      // the cloud reference was raised to 5.0 the byte written for a given mass of condensate
-      // roughly halved, but the coefficient was left alone, so optical depth silently dropped
-      // by ~2x across the whole volume. That is what made the lighting look wrong: clouds went
-      // translucent and their bases lost the darkness a storm needs. The coefficients are now
-      // pinned to the same references the packer uses, so the two cannot drift apart again.
-      float totalExtinction = cloudD * 0.0055 + precipD * 0.00019;
+      // So the renderer uses a *calibrated effective* coefficient. The requirement it has to
+      // satisfy is not "match droplet optics" but "put a mature cumulonimbus core in the
+      // optically thick regime while keeping the depth of a cloud resolvable". Picking
+      // K = 0.02 gives:
+      //
+      //     cloudD 1.0 (4.5 g/kg core)  -> tau  10 per 500 m voxel   opaque, as a core should be
+      //     cloudD 0.3 (1.35 g/kg edge) -> tau   3 per voxel          lit, translucent, sculpted
+      //     cloudD 0.1 (0.45 g/kg wisp) -> tau   1 per voxel          thin, sky visible through
+      //
+      // which is a factor of ~7 of usable dynamic range -- enough to read a cauliflower surface,
+      // a dark base and a bright rim off one byte.
+      //
+      // This used to be 0.0055, and the comment above it claimed 0.75 /m for 10 um droplets. That
+      // number was wrong by 136x (a 4.5 g/kg core carries tau 2.8 across a whole voxel, not 375),
+      // so every cloud rendered as thin grey gas and the cores never closed up. Combined with the
+      // gamma-compressed packing ramp, which saturated display density above ~0.7 g/kg, that is
+      // why storms came out as flat translucent slabs.
+      //
+      // Precipitation is a different regime and stays weak on purpose: 0.5 mm raindrops have
+      // r_eff ~ 250 um, so sigma is ~25x smaller per unit mass than cloud droplets. A rain shaft
+      // should read as a translucent curtain you can see the landscape through, exactly as it
+      // does in nature.
+      float totalExtinction = cloudD * SIGMA_CLOUD + precipD * SIGMA_PRECIP;
       if (totalExtinction > 0.00004) {
         // Step length follows the local density: thin wisps take longer strides, opaque
         // cores take shorter ones, so the same budget resolves far more of the cloud.

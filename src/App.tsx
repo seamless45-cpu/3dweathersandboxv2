@@ -172,6 +172,47 @@ export function App() {
 
     let rafId = 0;
     let prevTime = performance.now();
+      // Debug handle for the headless capture harness (scripts/headless/capture.mjs).
+      //
+      // Software rendering runs this scene at ~20 fps, so the wall-clock route to "a mature storm
+      // is on screen" takes many minutes per screenshot and is unusable for iterating on visuals.
+      // These hooks let the harness advance simulation time without rendering every frame, and aim
+      // the camera at a feature, so a screenshot of a specific weather phenomenon is reproducible
+      // rather than a matter of waiting and hoping.
+      //
+      // Deliberately tiny and inert: nothing here runs unless something calls it, so there is no
+      // cost in normal use and no behavioural change to the app.
+      // Assign to globalThis rather than window so it survives React StrictMode's double-mount, which
+      // would otherwise replace the object (and any state a caller holds) mid-run.
+      (globalThis as unknown as Record<string, unknown>).__meteolab = {
+        advance(seconds: number) {
+          // Step the coordinator directly, skipping render work.
+          //
+          // `step` clamps realDt to 50 ms and then multiplies by the speed argument, so asking for
+          // 1/60 s at speed 1 advances only ~0.017 s of simulated time per call. Passing a large
+          // multiplier instead keeps the number of steps low: at speed 600 and realDt 0.05 each
+          // call advances 30 s of model time, so an hour of storm costs 120 steps rather than
+          // 129 600. The coordinator sub-steps internally to keep the integration stable, so the
+          // physics is the same either way.
+          const target = seconds;
+          let guard = 0;
+          const start = coordinator.getTelemetrySnapshot().simTimeSec;
+          while (coordinator.getTelemetrySnapshot().simTimeSec - start < target && guard++ < 4000) {
+            coordinator.step(0.05, 600, false, engine.cameraCtrl.posX, engine.cameraCtrl.posZ);
+          }
+          return coordinator.getTelemetrySnapshot().simTimeSec;
+        },
+        simSeconds: () => coordinator.getTelemetrySnapshot().simTimeSec,
+        setCamera(px: number, py: number, pz: number, yaw: number, pitch: number) {
+          engine.cameraCtrl.posX = px;
+          engine.cameraCtrl.posY = py;
+          engine.cameraCtrl.posZ = pz;
+          engine.cameraCtrl.yaw = yaw;
+          engine.cameraCtrl.pitch = pitch;
+        },
+        telemetry: () => coordinator.getTelemetrySnapshot(),
+      };
+
     let uiSyncAccum = 0;
     let lastCadence: PhysicsCadence | null = null;
 

@@ -49,7 +49,7 @@ export interface ConvectiveInjectionInstability {
  * every graupel value the scheme produces, at a quantisation of 0.031 g/kg — still finer than
  * the 0.006 g/kg visibility threshold.
  */
-const PACK_SCALE = 32;
+const PACK_SCALE = 64;
 /**
  * Hard ceiling on total suspending condensate, g/kg.
  *
@@ -458,7 +458,17 @@ export class AtmosphericFluidGrid {
     //
     // Precipitation rises with it for the same reason: 8.5 g/kg covers the 5.2 g/kg peak the
     // shaft injection reaches without clipping the top of the ramp.
-    this.cloudLut = buildPackLut(5.0, 0.72);
+    // Linear ramp (gamma 1.0), reference 4.5 g/kg -- the QV ceiling, so the byte maps
+    // monotonically onto every condensate value the scheme can physically produce.
+    //
+    // This used to be gamma 0.72 against a 5.0 g/kg reference. A sub-unity gamma expands the low
+    // end and compresses the top, which is backwards for a density readout: measured over a mature
+    // supercell, 42% of cloudy voxels packed to a byte under 46, 0.1% exceeded 162, and a genuine
+    // 2.4 g/kg core only reached byte 151 (59%). Every density above ~0.7 g/kg therefore rendered
+    // at nearly the same opacity, and the cloud came out as one flat grey slab with no visible
+    // core, turret or overshooting top. The physical fields were always right; only the display
+    // ramp was compressing them.
+    this.cloudLut = buildPackLut(4.5, 1.0);
     this.precipLut = buildPackLut(8.5, 0.75);
   }
 
