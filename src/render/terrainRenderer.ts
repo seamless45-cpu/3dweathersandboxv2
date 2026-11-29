@@ -279,7 +279,17 @@ const GRASS_VERT = /* glsl */ `
     vec2 worldXZ = uObserverPos.xz + relXZ;
 
     float dist = length(relXZ);
-    vDistFade = 1.0 - smoothstep(patchSpan * 0.36, patchSpan * 0.49, dist);
+    // Two fades in one: the patch fades out at its rim so the tile has no visible edge, and it
+    // fades out again for *close* blades.
+    //
+    // The near fade is what stops the ground from being a thicket of needles. A blade is 7 cm
+    // wide at its base and 62 cm tall; within a couple of metres of the eye that is a tall,
+    // hard-edged sliver filling many pixels, which reads as a grey shard rather than as grass.
+    // Real short grass at that distance is a dense mat, not individual blades, so the near-field
+    // blades are faded out and the ground texture takes over.
+    float rimFade = 1.0 - smoothstep(patchSpan * 0.36, patchSpan * 0.49, dist);
+    float nearFade = smoothstep(0.6, 3.2, dist);
+    vDistFade = rimFade * nearFade;
 
     vHeightFrac = clamp(position.y / 0.62, 0.0, 1.0);
     float windSpeed = length(uWindXZ);
@@ -312,12 +322,21 @@ const GRASS_FRAG = /* glsl */ `
 
   void main() {
     if (vDistFade < 0.03) discard;
-    vec3 rootCol = vec3(0.10, 0.18, 0.06);
-    vec3 tipCol = vec3(0.28, 0.42, 0.15);
+
+    // Grass has to be authored in *linear* radiance, because the composite pass applies ACES tone
+    // mapping and a 1/2.2 gamma to everything it receives. The previous values were picked as if
+    // they were final sRGB colours, so they were gamma-encoded a second time on the way out,
+    // which lifts a green of 0.42 to about 0.68 and desaturates it toward grey. That is why the
+    // meadow rendered as pale silver shards instead of green blades.
+    //
+    // These are linear-space albedos: a fresh blade is around 0.06-0.10 linear green
+    // (sRGB ~ 0.42-0.55), and the root is in shadow so it is an order of magnitude darker.
+    vec3 rootCol = vec3(0.006, 0.016, 0.003);
+    vec3 tipCol = vec3(0.030, 0.085, 0.012);
     vec3 col = mix(rootCol, tipCol, vHeightFrac) * vShade;
     col *= mix(1.0, 0.62, uWetness);
     col *= uAmbientDim;
-    col += vec3(0.45, 0.52, 0.68) * uLightningFlash * vHeightFrac;
+    col += vec3(0.20, 0.26, 0.40) * uLightningFlash * vHeightFrac;
     gl_FragColor = vec4(col, 1.0);
   }
 `;

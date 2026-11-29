@@ -211,6 +211,7 @@ export function App() {
           engine.cameraCtrl.pitch = pitch;
         },
         telemetry: () => coordinator.getTelemetrySnapshot(),
+        tornadoes: () => coordinator.getTelemetrySnapshot().tornadoes,
       };
 
     let uiSyncAccum = 0;
