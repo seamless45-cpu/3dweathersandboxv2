@@ -59,6 +59,14 @@ export class AtmosphericSceneEngine {
   private precipRenderer: NearFieldPrecipitationRenderer;
   private rodRenderer: LightningRodRenderer;
   private tornadoRenderer: TornadoRenderer;
+  /** Same object as `tornadoRenderer.group`, exposed for headless inspection. */
+  public tornadoGroupDebug!: THREE.Group;
+  /** The main scene, exposed for headless inspection (see `debug3d` in App). */
+  public mainSceneDebug!: THREE.Scene;
+  /** The observer camera, exposed for headless raycast probes. */
+  public cameraDebug!: THREE.PerspectiveCamera;
+  /** The volumetric raymarch material, exposed for headless probes of shaft opacity. */
+  public volCloudMatDebug!: THREE.ShaderMaterial;
   /** Scratch vectors/colours for the precipitation light, reused every frame. */
   private precipLightDir = new THREE.Vector3(0.4, 0.8, -0.45);
   private precipLightColor = new THREE.Color(1, 0.97, 0.92);
@@ -303,6 +311,9 @@ export class AtmosphericSceneEngine {
     this.mainScene.add(this.precipRenderer.streakMesh);
     this.mainScene.add(this.rodRenderer.group);
     this.mainScene.add(this.tornadoRenderer.group);
+    this.tornadoGroupDebug = this.tornadoRenderer.group;
+    this.mainSceneDebug = this.mainScene;
+    this.cameraDebug = this.cameraCtrl.camera;
 
     // Post-Processing & Ray-Marching Fullscreen Quad Infrastructure
     this.postScene = new THREE.Scene();
@@ -332,6 +343,7 @@ export class AtmosphericSceneEngine {
         uPrecipDrift: { value: new THREE.Vector3() },
         uPrecipFallSpeed: { value: 7.0 },
         uFrozenShare: { value: 0 },
+        uShaftDensity: { value: 1 },
         uDomainSize: { value: DOMAIN_SIZE },
         uMaxAlt: { value: DOMAIN_MAX_ALT },
         uMaxSteps: { value: perfMgr.settings.raymarchSteps },
@@ -344,6 +356,7 @@ export class AtmosphericSceneEngine {
         uBoltLight2: { value: new THREE.Vector4() },
       },
     });
+    this.volCloudMatDebug = this.volCloudMat;
 
     this.compositeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -356,6 +369,13 @@ export class AtmosphericSceneEngine {
         uVolCloudTex: { value: null },
         uPrevVolTex: { value: null },
         uDepthTex: { value: null },
+        // Depth-clip extent for the volumetric composite. The raymarch terminates at scene
+        // geometry inside the volume shader, but `scene * T + S` still applies the result to
+        // whatever the scene pass drew at that pixel; these let the composite rescale the
+        // transmittance/inscatter pair to the part of the march actually in free space.
+        uVolNear: { value: 30.0 },
+        uVolFar: { value: 44000.0 },
+        uDepthEnabled: { value: 0 },
         uTexelSize: { value: new THREE.Vector2(1 / 800, 1 / 600) },
         uResolution: { value: new THREE.Vector2(800, 600) },
         uExposure: { value: 1.0 },
@@ -463,6 +483,8 @@ export class AtmosphericSceneEngine {
     this.volCloudMat.uniforms.uDepthTex.value = this.sceneRT.depthTexture;
     this.compositeMat.uniforms.uSceneTex.value = this.sceneRT.texture;
     this.compositeMat.uniforms.uDepthTex.value = this.sceneRT.depthTexture;
+    // Depth exists from the first frame onwards, so the composite's depth clip is live.
+    this.compositeMat.uniforms.uDepthEnabled.value = 1;
     this.compositeMat.uniforms.uTexelSize.value.set(1.0 / volW, 1.0 / volH);
     this.compositeMat.uniforms.uResolution.value.set(pixelW, pixelH);
     if (this.bloomPass) this.bloomPass.setSize(pixelW, pixelH);

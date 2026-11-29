@@ -13,6 +13,7 @@ const arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 && argv[
 
 const t = Number(arg('t', '2400'));
 const cam = arg('cam', '');
+const tor = Number(arg('tor', '-1'));
 const out = arg('out', '/tmp/shots/shot.png');
 const preset = arg('preset', 'supercell_alley');
 mkdirSync(dirname(out), { recursive: true });
@@ -36,9 +37,34 @@ for (let done = 0; done < t; done += 300) {
   await evalJs(c, `globalThis.__meteolab.advance(${Math.min(300, t - done)})`, true);
 }
 const simTime = await evalJs(c, 'Math.round(globalThis.__meteolab.simSeconds())');
-const tor = JSON.parse(await evalJs(c, 'JSON.stringify(globalThis.__meteolab.tornadoes())'));
+const torList = JSON.parse(await evalJs(c, 'JSON.stringify(globalThis.__meteolab.tornadoes())'));
 
-if (cam) {
+// Camera placement.
+//
+// Absolute coordinates are almost useless here: tornadoes advect across the domain, so a literal
+// position captured from one run points at empty sky in the next. Two relative forms instead:
+//
+//   --tor 0            frame tornado 0: stand `dist` metres downwind of it, look at it
+//   --dist 900         distance to stand from the target
+//   --height 1.7       eye height above ground
+//
+// The camera is aimed with atan2 rather than a hard-coded yaw so it actually points at the vortex.
+if (tor >= 0) {
+  const t = tor < torList.length ? torList[tor] : torList[0];
+  if (!t) { console.error('no tornado to frame'); }
+  else {
+    const dist = Number(arg('dist', '900'));
+    const height = Number(arg('height', '1.7'));
+    // Stand due south (+z) of the vortex and look north (-z), which is yaw 0 in this engine.
+    const cx = t.x;
+    const cz = t.z + dist;
+    // Pitch so the vertical centre of the funnel (about half of cloud base) is in frame.
+    const targetMidY = (t.cloudBaseM ?? 1000) * 0.45;
+    const pitch = Math.atan2(targetMidY - height, dist);
+    await evalJs(c, `globalThis.__meteolab.setCamera(${cx},${height},${cz},0,${pitch})`);
+    console.log(`framing tornado at (${Math.round(t.x)}, ${Math.round(t.z)}) from ${dist}m, pitch ${pitch.toFixed(3)}`);
+  }
+} else if (cam) {
   const [x, y, z, yaw, pitch] = cam.split(',').map(Number);
   await evalJs(c, `globalThis.__meteolab.setCamera(${x},${y},${z},${yaw},${pitch})`);
 }
@@ -53,5 +79,5 @@ const stats = await evalJs(c, `(() => { const cv = document.querySelector('canva
   return JSON.stringify({ cv: cv.width+'x'+cv.height, centre: Math.round(s/px.length) }); })()`);
 
 await screenshot(c, out);
-console.log(JSON.stringify({ simTime, tornadoes: tor.map((x) => ({ w: Math.round(x.windMS), drop: +x.funnelDrop.toFixed(2), r: Math.round(x.radiusM) })), ...JSON.parse(stats), out }));
+console.log(JSON.stringify({ simTime, tornadoes: torList.map((x) => ({ w: Math.round(x.windMS), drop: +x.funnelDrop.toFixed(2), r: Math.round(x.radiusM), x: Math.round(x.x), z: Math.round(x.z) })), ...JSON.parse(stats), out }));
 c.close();

@@ -73,6 +73,7 @@ const FUNNEL_VERT = /* glsl */ `
   varying vec3 vRadial;
   varying vec3 vViewDir;
   varying float vChord;
+  varying float vLocalAng;
 
   void main() {
     vUvF = uv;
@@ -92,6 +93,9 @@ const FUNNEL_VERT = /* glsl */ `
     profile += uFlare * smoothstep(0.80, 1.0, t) * uRadiusTop;
 
     float ang = atan(position.z, position.x);
+    // The *shading* azimuth has to be the angle around the funnel axis, not around the world
+    // origin, so it is passed through from here rather than recomputed from the world position.
+    vLocalAng = ang;
 
     // Axis sway. The funnel is dragged by the parent mesocyclone, and the amplitude of that
     // oscillation grows with height, so the vortex snakes rather than standing like a pole.
@@ -114,7 +118,17 @@ const FUNNEL_VERT = /* glsl */ `
     float r = profile * (1.0 + bump);
 
     vec3 local = radial * r;
-    local.y = t * uHeight;
+    // Hang the tube from cloud base, growing DOWNWARD.
+    //
+    // aRing is 0 at the ground and 1 at cloud base, so the tube runs from -uHeight to 0 in
+    // local space and the group sits at cloud base. Building it the other way -- from the ground
+    // upward -- is a real visual bug and was the reason partly-descended funnels were invisible:
+    // a vortex with drop = 0.22 is only ~265 m of condensation, but drawing it from the ground up
+    // made a 434 m wide, 265 m tall cone standing on the ground like a pile of dust, and there was
+    // nothing whatever between it and the cloud, which is exactly what the reference images show
+    // a funnel is NOT. A funnel is a pendant: its top is always at cloud base, and what the
+    // drop fraction controls is how far down it reaches.
+    local.y = -(1.0 - t) * uHeight;
     local.x += swayX;
     local.z += swayZ;
 
@@ -122,13 +136,15 @@ const FUNNEL_VERT = /* glsl */ `
     vWorldPos = wp.xyz;
     vViewDir = normalize(cameraPosition - wp.xyz);
 
-    // Chord length through the tube along the view ray: 2 * sqrt(R^2 - b^2) where b is the
-    // perpendicular distance from the axis. Approximated from the radial angle, this is what
-    // makes the limb optically thick and the centre thin -- the single cue that turns a flat
-    // alpha shell into something that reads as a cylinder of gas.
-    float cosToAxis = dot(vRadial, vViewDir);
-    float b = abs(cosToAxis);
-    vChord = sqrt(max(0.0, 1.0 - b * b));
+    // Chord length through a FILLED cylinder along the view ray.
+    //
+    // |n.w| is |cos| of the angle between the surface normal and the view ray, and the outer
+    // surface sits exactly a chord's length from the far side of the volume: the path is longest
+    // straight through the middle of the tube and vanishes at the silhouette. Writing the chord
+    // as sqrt(1 - b*b) inverted that -- it gave the *hollow shell* answer, ~0 through the centre
+    // and longest at the rim -- which drew every funnel as two bright wires with a transparent
+    // middle. That is a real geometry error, not a tuning issue.
+    vChord = clamp(abs(dot(vRadial, vViewDir)), 0.0, 1.0);
 
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
@@ -154,6 +170,7 @@ const FUNNEL_FRAG = /* glsl */ `
   varying vec3 vRadial;
   varying vec3 vViewDir;
   varying float vChord;
+  varying float vLocalAng;
 
   float hash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
@@ -178,7 +195,11 @@ const FUNNEL_FRAG = /* glsl */ `
     // Azimuth in the *world* frame, so the bands do not rotate with the vertices -- they are a
     // property of the air, not of the mesh. Combined with the ring coordinate this gives the
     // helical striation of a real funnel: bands climb as they wrap.
-    float ang = atan(vWorldPos.z, vWorldPos.x);
+    // Azimuth in the LOCAL frame. This used to be atan(vWorldPos.z, vWorldPos.x), but the group
+    // sits at the tornado's world position -- tens of kilometres out -- so the world angle was
+    // dominated by the translation and every fragment of the funnel got nearly the same value.
+    // The helical bands degenerated into horizontal stripes that did not wrap.
+    float ang = vLocalAng;
     float helical = ang * 3.4 + vRing * 11.0;
 
     // Two layers at different scales: broad condensation sheets and fine turbulent striation.
@@ -187,7 +208,10 @@ const FUNNEL_FRAG = /* glsl */ `
 
     // Condensate is densest where the pressure deficit is largest -- a few hundred metres up,
     // thinning both at the ground contact and as the funnel merges into the cloud base.
-    float vertFade = smoothstep(0.0, 0.10, vRing) * (1.0 - smoothstep(0.74, 1.0, vRing));
+    // vRing is 0 at the ground contact and 1 at cloud base. Condensate is thickest just above the
+    // contact point and fades as the funnel dissolves into the wall cloud, so the fade is written
+    // in terms of the physical ends rather than the build direction.
+    float vertFade = smoothstep(0.0, 0.12, vRing) * (1.0 - smoothstep(0.80, 1.0, vRing));
     float density = clamp(n * 1.75 - 0.42, 0.0, 1.0) * vertFade;
     density *= 0.72 + 0.28 * fine;
 
@@ -197,14 +221,33 @@ const FUNNEL_FRAG = /* glsl */ `
     // normalised chord length through the tube at this pixel, and uRadiusScale converts the
     // tube's radius into metres; that product is a physical path length through the condensate.
     float pathM = max(0.05, vChord * uRadiusScale);
-    // Extinction for a condensate funnel of a few tenths of a g/kg is of order 1e-3 per metre.
-    float tau = density * pathM * 0.0022;
-    float alpha = 1.0 - exp(-tau);
-
-    // Limb brightening in *emission* but darkening in *transmission* is the signature of a
-    // cylindrical medium: the silhouette edge has the longest path, so it is both the most
-    // opaque and the most lit. Without this the funnel has no roundness at all.
-    alpha *= 1.0 - 0.30 * vChord;
+    // Extinction through the funnel chord.
+    //
+    // The physical value for a condensate funnel carrying a few tenths of a g/kg with 10 um
+    // droplets is sigma ~ 0.045 /m, which through a 230 m chord gives tau ~ 10 -- correctly
+    // opaque. This used to be 0.0022 /m, which is 20x too low: tau came out around 0.3, alpha
+    // around 0.26, and then the strength gate (0.128 for an 18 m/s vortex) and the limb term cut
+    // it to ~0.03, i.e. essentially invisible. That is why a tornado the HUD called "mature, on
+    // the ground" had no funnel at all in the render.
+    //
+    // 0.045 is used directly rather than fudged: tapering happens through the density field
+    // (condensate really is patchy) and through uOpacity (a forming vortex really does have a
+    // thinner sheet), not by making the medium artificially transparent.
+    float tau = density * pathM * 0.045;
+    // Mie multiple-scattering tail. In real condensate the optical depth through a funnel chord is
+    // of order 10, so single-scattering transmittance exp(-tau) is exactly 0 and every pixel in
+    // the core renders pure white -- which is what the first attempt did. Real multiple scattering
+    // through the cloud drops the effective extinction by roughly an order of magnitude, so the
+    // *radiative* optical depth is what sets how much of the sky shows through, and the alpha is
+    // built from that. The result is still close to opaque at the centre, as it should be, but
+    // the value is a legible 0.3-0.6 instead of saturating.
+    float tauEff = 0.10 * tau;
+    // Square root, not linear: a cylinder whose transmittance fell linearly in the chord would
+    // have a hard edge, and the whole point of a volumetric is that the silhouette is soft. This
+    // yields a soft limb, a dense middle and a smooth read across the tube.
+    float alpha = sqrt(clamp(1.0 - exp(-tauEff), 0.0, 1.0));
+    // Slight limb darkening on top: the widest path is also the most self-shadowed.
+    alpha *= 1.0 - 0.18 * vChord;
 
     // The simulation fades a funnel in as it strengthens and as it descends, so the global
     // opacity has to reach the output. Leaving it unapplied made every funnel fully opaque the
@@ -216,8 +259,18 @@ const FUNNEL_FRAG = /* glsl */ `
     // ---- Shading ------------------------------------------------------------------------
     // A funnel is a dark grey body. Because it is optically thin at the centre you see *into*
     // it, and the interior is darker than the sunlit near wall.
-    vec3 baseCol = mix(vec3(0.070, 0.073, 0.079), vec3(0.355, 0.365, 0.390), uDaylight);
-    baseCol *= mix(0.62, 1.0, smoothstep(0.9, 0.15, vChord));
+    // A condensation funnel is a *dark* object: it is condensate seen against a brighter sky and
+    // cloud base, and the contrast is what makes it read. The first version used a mid-grey close
+    // to the sky's own luminance, so the funnel was geometrically correct and visually invisible.
+    //
+    // The body is deliberately much darker than any plausible sky, then lifted slightly at the
+    // limb so the silhouette does not read as a hole cut in the image. Multiple scattering through
+    // a few hundred metres of condensate cannot make the body brighter than the cloud behind it,
+    // so there is no physical reason for it to approach sky luminance.
+    vec3 baseCol = mix(vec3(0.010, 0.011, 0.013), vec3(0.030, 0.032, 0.037), uDaylight);
+    // Roundness comes from the mass, not from a shell normal: the centre of the tube is the
+    // densest and the rim the thinnest, so the centre is shaded deepest.
+    baseCol *= mix(0.55, 1.0, 1.0 - vChord);
 
     // Ground dust: earth-toned, only in the lowest part, and only when the vortex is lofting.
     float dustBand = smoothstep(0.34, 0.0, vRing) * uDebris;
@@ -234,20 +287,29 @@ const FUNNEL_FRAG = /* glsl */ `
 
     // Fresnel rim on the silhouette edge, warm by day.
     float fres = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 2.4);
-    baseCol += vec3(1.0, 0.95, 0.86) * fres * uDaylight * 0.55 * (1.0 - dustBand);
+    baseCol += vec3(1.0, 0.95, 0.86) * fres * uDaylight * 0.12 * (1.0 - dustBand);
 
     // The condensation core at the very base is where pressure is lowest and the funnels
     // brightest: a narrow bright column that is normally hidden inside the dust sheath.
     float coreGlow = uCoreGlow * smoothstep(0.40, 0.05, vRing) * smoothstep(0.0, 0.35, vChord);
-    baseCol += vec3(0.78, 0.82, 0.90) * coreGlow * 0.9;
+    baseCol += vec3(0.30, 0.32, 0.36) * coreGlow * 0.5;
 
     // Filament contrast: the visible bands are brighter where the condensate is dense.
-    baseCol *= 0.72 + 0.62 * n;
+    baseCol *= 0.72 + 0.42 * n;
 
     if (uLightning > 0.001) {
       float d = length(uLightningPos - vWorldPos);
-      float att = 1.0 / (1.0 + d * d * 2.2e-8);
-      baseCol += vec3(0.72, 0.80, 1.0) * uLightning * att * 4.2;
+      // A bolt lights the funnel only if it is close, and only if it is actually dark enough for
+      // the flash to be the dominant light.
+      //
+      // The old falloff was 1/(1 + d^2 * 2.2e-8), which is still 0.92 at two kilometres -- it
+      // barely decayed at all -- and it was multiplied by a gain of 4.2. Since uLightning peaks
+      // around 1.2, a single distant flash could add ~4.7 radiance to the body colour. That is
+      // well past the ACES white point, so the tornado rendered as a solid white cone for the
+      // duration of every flash. In daylight there is no reason for a flash to dominate at all.
+      float att = 1.0 / (1.0 + (d / 2200.0) * (d / 2200.0));
+      float darkness = mix(0.18, 1.0, 1.0 - uDaylight);
+      baseCol += vec3(0.72, 0.80, 1.0) * uLightning * att * darkness * 1.35;
     }
 
     gl_FragColor = vec4(baseCol * alpha, alpha);
@@ -337,7 +399,11 @@ const DEBRIS_FRAG = /* glsl */ `
 
     if (uLightning > 0.001) {
       float d = length(uLightningPos - vWorldPos);
-      col += vec3(0.7, 0.78, 1.0) * uLightning * (1.0 / (1.0 + d * d * 2.2e-8)) * 3.0;
+      // Same distance/discipline fix as the funnel body: the flat falloff plus a 3.0 gain made
+      // every debris billboard flare to white during a flash.
+      float att = 1.0 / (1.0 + (d / 2200.0) * (d / 2200.0));
+      float darkness = mix(0.18, 1.0, 1.0 - uDaylight);
+      col += vec3(0.7, 0.78, 1.0) * uLightning * att * darkness * 1.1;
     }
 
     gl_FragColor = vec4(col, shape * vOpacityD);
@@ -532,7 +598,18 @@ export class TornadoRenderer {
       vertexShader: FUNNEL_VERT,
       fragmentShader: FUNNEL_FRAG,
       transparent: true,
-      depthWrite: false,
+      // Depth discipline is load-bearing here, in a way that is not obvious from the material
+      // alone.
+      //
+      // The volumetric cloud/rain pass runs as a separate full-screen pass afterwards and stops
+      // each ray at the depth texture. While this material had depthWrite off, the funnel wrote no
+      // depth, so the raymarch marched straight through it and composited cloud *and* rain over
+      // the top. The funnel was drawn first and then buried: geometry correct, alpha correct,
+      // and essentially invisible. Writing depth makes the raymarch terminate at the funnel, so
+      // what reaches the eye is the funnel silhouetted against the cloud base instead of behind a
+      // veil of it.
+      depthWrite: true,
+      depthTest: true,
       // Premultiplied output: the fragment writes colour already multiplied by alpha, so the
       // blend function must be ONE / ONE_MINUS_SRC_ALPHA rather than the default SRC_ALPHA.
       // With default blending a premultiplied colour is multiplied by alpha twice and the
@@ -718,7 +795,8 @@ export class TornadoRenderer {
       const visualSpin = Math.min(6.5, omega * 2.4 + 0.35);
 
       inst.spinPhase += dt * visualSpin;
-      inst.group.position.set(t.x, groundY, t.z);
+      // Position the group at CLOUD BASE: the funnel geometry hangs downward from local y = 0.
+      inst.group.position.set(t.x, cloudBase, t.z);
 
       const fu = inst.funnelMat.uniforms;
       fu.uTime.value = inst.spinPhase;
@@ -727,19 +805,34 @@ export class TornadoRenderer {
       // Flare into the wall cloud at the top: a funnel is a vertex of the parent's rotation, so
       // its mouth widens sharply where it merges. The top radius is a multiple of the *funnel*
       // radius, not the core radius, or the flare would swamp the whole column.
+      // Ground radius is the condensation funnel's own width. The mouth flare is capped by the
+      // *height* of the column: a real funnel's flare is a cone angle of roughly 20-30 degrees off
+      // the axis, so a funnel that only reaches 265 m down cannot be 434 m wide at its mouth --
+      // that is a disc, not a funnel. 5.5x is the limit for a full-height column; shorter ones
+      // scale their mouth with their length, which is what makes a stubby pendant read as a stub.
+      const flareAngleGain = Math.min(5.5, Math.max(1.6, funnelHeight / Math.max(120, funnelR) * 2.1));
       fu.uRadiusGround.value = funnelR;
-      fu.uRadiusTop.value = funnelR * 5.5;
+      fu.uRadiusTop.value = funnelR * flareAngleGain;
+      fu.uRadiusScale.value = funnelR * flareAngleGain;
       fu.uHeight.value = funnelHeight;
       fu.uSpin.value = visualSpin;
       fu.uLean.value = Math.min(0.22, 0.045 + t.windMS * 0.0016);
       fu.uFlare.value = 0.30 + Math.min(0.35, t.windMS * 0.004);
-      fu.uRadiusScale.value = funnelR * 5.5;
       fu.uSunDir.value.copy(params.sunDir);
       fu.uDaylight.value = params.daylight;
       fu.uCameraPos.value.copy(params.cameraPos);
       fu.uLightning.value = params.lightningIntensity;
       fu.uLightningPos.value.copy(params.lightningPos);
-      fu.uOpacity.value = Math.max(0, Math.min(1, (t.windMS - 10) / 40)) * (0.55 + 0.45 * drop);
+      // Visibility ramp, not an optical-depth multiplier.
+      //
+      // This used to be ((wind - 10)/40) * (0.55 + 0.45*drop), so an 18 m/s vortex multiplied its
+      // optical depth by 0.128. Since a funnel's alpha is (1 - exp(-tau)) and tau was already
+      // small, that squared the thinness and erased the feature. A funnel does not become
+      // transparent because the wind is moderate: it becomes *narrower and shorter*. Width and
+      // height already track the wind through `funnelR` and `drop`, so this term only has to fade
+      // the last bit of a dissipating vortex.
+      const visRamp = Math.max(0, Math.min(1, (t.windMS - 6) / 12));
+      fu.uOpacity.value = visRamp;
       // The bright condensation core at the base appears once the vortex is genuinely tight.
       fu.uCoreGlow.value = Math.max(0, Math.min(1, (t.windMS - 24) / 45)) * drop;
 

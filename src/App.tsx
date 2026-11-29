@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Eye } from 'lucide-react';
 import { StormAudio } from './audio/stormAudio';
+import * as THREE from 'three';
 import { CameraMode } from './render/cameraController';
 import { AtmosphericSceneEngine } from './render/sceneEngine';
 import {
@@ -204,14 +205,42 @@ export function App() {
         },
         simSeconds: () => coordinator.getTelemetrySnapshot().simTimeSec,
         setCamera(px: number, py: number, pz: number, yaw: number, pitch: number) {
+          // Force ground mode first. `syncCameraTransform` takes its position from the orbit
+          // parameters whenever the controller is in orbit mode, so writing posX/posY/posZ while
+          // orbiting is silently discarded. Leaving the headless camera wherever the app happened
+          // to be looking made every capture frame the wrong patch of sky.
+          engine.cameraCtrl.setMode('ground');
           engine.cameraCtrl.posX = px;
           engine.cameraCtrl.posY = py;
           engine.cameraCtrl.posZ = pz;
           engine.cameraCtrl.yaw = yaw;
           engine.cameraCtrl.pitch = pitch;
+          // The camera object itself is only synced on the next update, so report where it
+          // actually ended up rather than trusting the writes above.
+          engine.cameraCtrl.update(0);
         },
         telemetry: () => coordinator.getTelemetrySnapshot(),
         tornadoes: () => coordinator.getTelemetrySnapshot().tornadoes,
+        // Live render objects, for headless inspection only.
+        //
+        // Chasing an invisible funnel through shader maths alone is guesswork: whether the mesh
+        // exists, where it sits, and what its uniforms actually hold at screenshot time are facts
+        // the DOM cannot answer. Exposing the group and the scene lets the probe read them
+        // directly instead of inferring from pixels.
+        debug3d: () => ({
+          scene: engine.mainSceneDebug,
+          tornadoGroup: engine.tornadoGroupDebug,
+          camera: engine.cameraDebug,
+          volMat: engine.volCloudMatDebug,
+        }),
+        THREE,
+        // Synchronous re-render, for headless canvas readback.
+        //
+        // The renderer runs without `preserveDrawingBuffer`, so the drawing buffer is gone by the
+        // time a later CDP call could read it. Rendering and reading in the same task is the only
+        // way to get pixels without asking the compositor, which is the path that intermittently
+        // hangs under SwiftShader.
+        renderNow: () => engine.renderFrame(1 / 60, coordinator, perfMgr),
       };
 
     let uiSyncAccum = 0;
