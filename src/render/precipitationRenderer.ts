@@ -27,6 +27,8 @@ const RAIN_STREAK_VERT = /* glsl */ `
   uniform float uFrozenMix;
 
   varying float vAlpha;
+
+  varying float vApparentPx;
   varying vec2 vLocalUv;
   // Cross-section basis and view direction, so the fragment shader can reconstruct a surface
   // normal for the water cylinder and shade it as a lens rather than as a flat decal.
@@ -103,6 +105,13 @@ const RAIN_STREAK_VERT = /* glsl */ `
       + vec3(uShearTop.x - shearAmount, 0.0, uShearTop.z - shearAmountZ) * 0.004;
 
     vAlpha = 1.0 - smoothstep(boxSpan * 0.32, boxSpan * 0.49, dist);
+    // Apparent width in pixels, carried to the fragment stage.
+    //
+    // A drop is a transparent object: the amount of light it blocks depends on how much of the
+    // *scene* it covers, not on how big it is. A hailstone 7.7 cm across at five metres covers
+    // hundreds of pixels, and drawing that at full alpha paints an opaque white slab -- which is
+    // exactly the artefact this fixes. Real near-field rain is visible *through*.
+    vApparentPx = halfWidth / max(uPixelWorldAt1m * dist, 1e-6);
     vLocalUv = vec2(aCornerX * 0.5 + 0.5, aCornerY);
     vSide = side;
     vViewDir = viewDir;
@@ -135,6 +144,7 @@ const RAIN_STREAK_FRAG = /* glsl */ `
   varying float vDiameter;
   varying float vPopulation;
   varying float vShear;
+  varying float vApparentPx;
 
   void main() {
     if (vAlpha <= 0.004) discard;
@@ -222,6 +232,20 @@ const RAIN_STREAK_FRAG = /* glsl */ `
     // soften the scene behind them. Keeping their alpha low is what makes drizzle read as mist
     // rather than as a light rain shower.
     a *= mix(0.55, 1.0, smoothstep(0.0006, 0.0032, vDiameter));
+
+    // Alpha falls as the drop covers more screen area.
+    //
+    // This is the single most important term for making near-field rain read as water instead of
+    // as white blocks. A transparent body occludes a fraction of what is behind it proportional to
+    // its cross-section *per unit of projected area*, so as it grows on screen its per-pixel
+    // opacity has to fall. The reference width is ~2 px: a drop at or below that keeps full
+    // alpha (it is a point sample of the curtain), and beyond it coverage grows roughly as the
+    // square root until the drop is a large, faint lens.
+    //
+    // Without this the shader drew a 7.7 cm hailstone at five metres -- hundreds of pixels of
+    // opaque white -- which is what produced the blocky blobs across the storm screenshots.
+    float areaFalloff = 1.0 / max(1.0, sqrt(vApparentPx / 2.0));
+    a *= mix(1.0, areaFalloff, 0.85);
 
     // Ice pellets are brighter and whiter than rain: they scatter rather than refract.
     col = mix(col, vec3(0.93, 0.96, 1.0) * (0.5 + 0.5 * ndl), uFrozenShare * 0.45);

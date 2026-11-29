@@ -142,6 +142,15 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
     );
   }
 
+  // Extinction, expressed once so the light march and the primary march cannot disagree.
+  //
+  // SIGMA_CLOUD is a calibrated effective coefficient, not a raw droplet-optics value -- see the
+  // long note at its use site. Both terms are per unit of packed density byte, so they carry
+  //
+  // same 4.5 g/kg cloud / 8.5 g/kg precip reference as the packer in fluidGrid.
+  const float SIGMA_CLOUD = 0.02;
+  const float SIGMA_PRECIP = 0.00019;
+
   // Samples physically synchronized cloud & precipitation density at worldPos.
   //
   // Structure cost is spent only where it is visible: a low-frequency domain warp breaks up
@@ -388,7 +397,9 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       vec4 sv = texture(uVolTex, uvw);
       // Must track the same packing references as the main extinction term below, or a cloud
       // shadows itself differently from how it scatters.
-      opticalDepth += (sv.r * 0.0055 * 0.55 + sv.g * 0.00019 * 0.6) * stepLen;
+      // Weighted below 1.0 because four widely-spaced taps integrate a much longer path than the
+      // eye ray and would otherwise over-darken every core to black.
+      opticalDepth += (sv.r * SIGMA_CLOUD * 0.55 + sv.g * SIGMA_PRECIP * 0.6) * stepLen;
     }
     opticalDepth *= cheap > 0.5 ? 2.0 : 1.0;
     // Dual-octave multiple scattering approximation (Schneider 2015) so deep clouds retain realistic internal glow
@@ -496,8 +507,12 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
     // is exactly how a night storm actually looks.
     vec3 nightTop = vec3(0.026, 0.038, 0.070) + vec3(0.048, 0.062, 0.098) * moonElev;
     vec3 nightBottom = vec3(0.015, 0.021, 0.038) + vec3(0.026, 0.034, 0.056) * moonElev;
-    vec3 skyAmbientTop = mix(nightTop, mix(vec3(0.18, 0.24, 0.36), vec3(0.34, 0.48, 0.68), sunElev), daylight);
-    vec3 skyAmbientBottom = mix(nightBottom, mix(vec3(0.10, 0.13, 0.18), vec3(0.18, 0.22, 0.29), sunElev), daylight);
+    // Sky ambient on the cloud, in the same linear units as the sky dome above. The day values
+    // used to be (0.18,0.24,0.36)-(0.34,0.48,0.68), roughly twice what the tone curve wants;
+    // combined with a sun radiance of 3.15 that made cloud interiors read as flat white and
+    // removed the shadowing that gives a cumulonimbus its structure. Reduced to match the dome.
+    vec3 skyAmbientTop = mix(nightTop, mix(vec3(0.075, 0.100, 0.150), vec3(0.140, 0.200, 0.285), sunElev), daylight);
+    vec3 skyAmbientBottom = mix(nightBottom, mix(vec3(0.042, 0.055, 0.076), vec3(0.075, 0.092, 0.122), sunElev), daylight);
 
     vec3 accumLight = vec3(0.0);
     float transmittance = 1.0;
@@ -548,21 +563,37 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       float iceFrac = vol.b;
       float localFlash = vol.a;
 
-      // Extinction coefficients, derived from droplet optics rather than tuned by eye.
+      // Extinction coefficients.
       //
-      // sigma_ext = 3·LWC / (2·rho_w·r_eff), with the byte→mass mapping set by the packing
-      // references (5.0 g/kg cloud, 8.5 g/kg precip, see fluidGrid's buildPackLut). At full
-      // byte that gives sigma = 0.75 m^-1 for 10 µm cloud droplets and 0.0255 m^-1 for 0.5 mm
-      // raindrops -- a ratio of ~29:1, which is the whole reason a core goes opaque inside a
-      // single voxel while a rain shaft stays a translucent curtain you can see through.
+      // The physical formula is sigma_ext = 3*LWC / (2*rho_w*r_eff). For a real cumulus
+      // (r_eff ~ 10 um, LWC ~ 1 g/kg) that gives 0.15 /m -- an optical depth of 1 every seven
+      // metres. A 500 m voxel would then be tau = 75, and a cloud would be fully opaque inside a
+      // thousandth of its own depth. That is physically correct and completely unrenderable: it
+      // removes every gradient, and the only thing a ray-march could show is a flat white wall.
       //
-      // These were previously 0.0026 and 0.0016 against packing references of 1.4/7.0. When
-      // the cloud reference was raised to 5.0 the byte written for a given mass of condensate
-      // roughly halved, but the coefficient was left alone, so optical depth silently dropped
-      // by ~2x across the whole volume. That is what made the lighting look wrong: clouds went
-      // translucent and their bases lost the darkness a storm needs. The coefficients are now
-      // pinned to the same references the packer uses, so the two cannot drift apart again.
-      float totalExtinction = cloudD * 0.0055 + precipD * 0.00019;
+      // So the renderer uses a *calibrated effective* coefficient. The requirement it has to
+      // satisfy is not "match droplet optics" but "put a mature cumulonimbus core in the
+      // optically thick regime while keeping the depth of a cloud resolvable". Picking
+      // K = 0.02 gives:
+      //
+      //     cloudD 1.0 (4.5 g/kg core)  -> tau  10 per 500 m voxel   opaque, as a core should be
+      //     cloudD 0.3 (1.35 g/kg edge) -> tau   3 per voxel          lit, translucent, sculpted
+      //     cloudD 0.1 (0.45 g/kg wisp) -> tau   1 per voxel          thin, sky visible through
+      //
+      // which is a factor of ~7 of usable dynamic range -- enough to read a cauliflower surface,
+      // a dark base and a bright rim off one byte.
+      //
+      // This used to be 0.0055, and the comment above it claimed 0.75 /m for 10 um droplets. That
+      // number was wrong by 136x (a 4.5 g/kg core carries tau 2.8 across a whole voxel, not 375),
+      // so every cloud rendered as thin grey gas and the cores never closed up. Combined with the
+      // gamma-compressed packing ramp, which saturated display density above ~0.7 g/kg, that is
+      // why storms came out as flat translucent slabs.
+      //
+      // Precipitation is a different regime and stays weak on purpose: 0.5 mm raindrops have
+      // r_eff ~ 250 um, so sigma is ~25x smaller per unit mass than cloud droplets. A rain shaft
+      // should read as a translucent curtain you can see the landscape through, exactly as it
+      // does in nature.
+      float totalExtinction = cloudD * SIGMA_CLOUD + precipD * SIGMA_PRECIP;
       if (totalExtinction > 0.00004) {
         // Step length follows the local density: thin wisps take longer strides, opaque
         // cores take shorter ones, so the same budget resolves far more of the cloud.
@@ -689,9 +720,19 @@ export const SKY_DOME_FRAG = /* glsl */ `
     float sunElev = clamp(sunY, 0.02, 1.0);
     float moonElev = clamp(uMoonDir.y, 0.0, 1.0);
 
-    // Rayleigh zenith-to-horizon gradient, day regime
-    vec3 zenithCol = mix(vec3(0.08, 0.18, 0.38), vec3(0.12, 0.34, 0.72), smoothstep(0.02, 0.45, sunElev));
-    vec3 horizonCol = mix(vec3(0.72, 0.56, 0.44), vec3(0.62, 0.76, 0.92), smoothstep(0.04, 0.38, sunElev));
+    // Rayleigh zenith-to-horizon gradient, day regime.
+    //
+    // These are LINEAR radiance values feeding ACES tone mapping, not display colours, and the
+    // distinction mattered: a horizon blue of 0.92 tones to sRGB 0.90, i.e. essentially white.
+    // Every screenshot showed the horizon as a hard blown-out band with no colour left in it.
+    // Working backwards from what a photograph of a fair sky actually looks like -- horizon
+    // around sRGB 0.80, zenith around 0.55 in blue -- ACES needs linear ~0.48 at the horizon and
+    // ~0.13 overhead, so the ramp below is roughly half the previous magnitude with the same hue.
+    //
+    // The relative values preserve the physical Rayleigh ratio (blue >> green > red); only the
+    // absolute scale changed, which is what the tone curve was objecting to.
+    vec3 zenithCol = mix(vec3(0.030, 0.068, 0.145), vec3(0.055, 0.150, 0.310), smoothstep(0.02, 0.45, sunElev));
+    vec3 horizonCol = mix(vec3(0.300, 0.230, 0.180), vec3(0.330, 0.400, 0.480), smoothstep(0.04, 0.38, sunElev));
 
     // Night regime: airglow-limited navy, brightened by whatever moonlight is above the horizon
     vec3 nightZenith = vec3(0.006, 0.011, 0.028) + vec3(0.018, 0.028, 0.058) * moonElev;
@@ -704,11 +745,13 @@ export const SKY_DOME_FRAG = /* glsl */ `
     // of it, which is the light that makes a sunset storm photograph worth taking.
     float twilight = clamp(1.0 - abs(sunY) / 0.13, 0.0, 1.0);
     twilight *= twilight;
-    horizonCol += vec3(0.52, 0.20, 0.05) * twilight * (1.0 - uRainHaze * 0.7);
+    horizonCol += vec3(0.30, 0.105, 0.024) * twilight * (1.0 - uRainHaze * 0.7);
 
     // Overcast rain-induced haze desaturation near observer
-    zenithCol = mix(zenithCol, vec3(0.20, 0.25, 0.32), uRainHaze * 0.75);
-    horizonCol = mix(horizonCol, vec3(0.32, 0.37, 0.44), uRainHaze * 0.82);
+    // A stormy sky is *darker* than a clear one, not merely less saturated, so the haze colour
+    // sits below the clear-sky ramp rather than above it.
+    zenithCol = mix(zenithCol, vec3(0.055, 0.068, 0.088), uRainHaze * 0.85);
+    horizonCol = mix(horizonCol, vec3(0.115, 0.132, 0.158), uRainHaze * 0.9);
 
     float horizonCurve = pow(1.0 - zenith, 3.2);
     vec3 sky = mix(zenithCol, horizonCol, horizonCurve);

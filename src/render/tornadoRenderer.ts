@@ -690,10 +690,27 @@ export class TornadoRenderer {
       // The funnel extends only as far down as the vortex has actually descended.
       const drop = Math.max(0, Math.min(1, t.funnelDrop));
       const fullHeight = cloudBase - groundY;
-      const funnelHeight = Math.max(60, fullHeight * Math.max(0.12, drop));
+      // A condensation funnel hangs from cloud base and stops where the pressure deficit can no
+      // longer hold condensation. Even a barely-descended one is a visible pendant beneath the
+      // wall cloud rather than a 60 m speck, so the floor is a real fraction of the column.
+      const funnelHeight = Math.max(140, fullHeight * Math.max(0.18, drop));
 
-      // Radius of maximum wind sets the funnel width.
+      // Radius of maximum wind -- the *vortex* core, used for the rotation dynamics below.
       const coreR = Math.max(28, Math.min(420, t.radiusM));
+
+      // The *visible condensation funnel* is much narrower than the radius of maximum wind, and
+      // its width is not a fixed fraction of it.
+      //
+      // `radiusM` is the mesocyclone-scale core radius (hundreds of metres). Multiplying it by 0.34
+      // drew a funnel ~270 m across while a barely-descended one is only ~140 m tall, so the shape
+      // rendered as a flat disc rather than a column -- and at any real viewing distance it
+      // vanished. A tornado's condensation funnel is tens of metres wide, tightening as the vortex
+      // spins up (angular momentum conservation in the converging inflow), which is why a violent
+      // tornado is a thin rope while a weak one is a stubby, diffuse pendant.
+      //
+      // Scaling the visible radius inversely with wind reproduces that: ~80 m at EF0 tapering to
+      // ~20 m at EF4, with a floor so it never degenerates to a sub-pixel thread.
+      const funnelR = Math.max(16, Math.min(110, 1500 / Math.max(14, t.windMS)));
 
       // Angular velocity is V / R -- the actual rotation rate of the vortex. Scaled for
       // legibility while staying monotonic in wind.
@@ -707,13 +724,16 @@ export class TornadoRenderer {
       fu.uTime.value = inst.spinPhase;
       // A real funnel is narrow where it meets the ground and broad at cloud base. The ground
       // radius tracks the vortex core; the top flares into the wall cloud.
-      fu.uRadiusGround.value = coreR * 0.34;
-      fu.uRadiusTop.value = coreR * 2.15;
+      // Flare into the wall cloud at the top: a funnel is a vertex of the parent's rotation, so
+      // its mouth widens sharply where it merges. The top radius is a multiple of the *funnel*
+      // radius, not the core radius, or the flare would swamp the whole column.
+      fu.uRadiusGround.value = funnelR;
+      fu.uRadiusTop.value = funnelR * 5.5;
       fu.uHeight.value = funnelHeight;
       fu.uSpin.value = visualSpin;
       fu.uLean.value = Math.min(0.22, 0.045 + t.windMS * 0.0016);
       fu.uFlare.value = 0.30 + Math.min(0.35, t.windMS * 0.004);
-      fu.uRadiusScale.value = coreR * 2.15;
+      fu.uRadiusScale.value = funnelR * 5.5;
       fu.uSunDir.value.copy(params.sunDir);
       fu.uDaylight.value = params.daylight;
       fu.uCameraPos.value.copy(params.cameraPos);
@@ -724,10 +744,23 @@ export class TornadoRenderer {
       fu.uCoreGlow.value = Math.max(0, Math.min(1, (t.windMS - 24) / 45)) * drop;
 
       // ---- Debris field -----------------------------------------------------------------
-      const touching = drop > 0.62 && t.windMS > 20;
+      // ---- Dust whirl ---------------------------------------------------------------------
+      //
+      // The debris/dust field used to be gated on `drop > 0.62 && wind > 20`, which tied it to the
+      // *condensation* funnel. That is the wrong threshold: lofting dust and loose debris needs
+      // roughly 15 m/s at the surface, far less than the ~40 m/s required to pull the cloud base
+      // down. A weak tornado is almost always seen first as a dust whirl, with condensation still
+      // aloft -- so gating dust on the funnel meant every EF0 in this model rendered as *nothing
+      // at all*, which is why a HUD reading "TORNADO mature" corresponded to an empty sky.
+      //
+      // It is now driven by wind alone, scaled so a 15 m/s vortex starts to lift dust and a
+      // 30 m/s one is throwing a full column. The skirt (ground-hugging dust apron) follows the
+      // same rule. The condensation funnel stays gated on pressure, as the physics requires.
+      const dustStrength = Math.max(0, Math.min(1, (t.windMS - 13) / 20));
+      const touching = dustStrength > 0.02;
       inst.debris.visible = touching;
       inst.skirt.visible = touching;
-      fu.uDebris.value = touching ? Math.min(1, (t.windMS - 20) / 50) : 0;
+      fu.uDebris.value = touching ? dustStrength : 0;
 
       if (touching) {
         const du = inst.debrisMat.uniforms;

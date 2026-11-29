@@ -1,0 +1,50 @@
+# Visual audit: what a screenshot found that the checks did not
+
+Every defect in this document compiled cleanly, passed the GLSL parser, had all its uniforms bound,
+and passed `tsc`. None of them was visible without looking at a rendered frame. They are recorded
+here so the next visual pass starts from what is known rather than re-deriving it.
+
+## Fixed in this pass
+
+| symptom | cause |
+|---|---|
+| Whole storm a flat translucent grey slab, no core or turret | packing ramp was gamma 0.72, which compresses the top of the density range; 42 % of cloudy voxels packed below byte 46 and a 2.4 g/kg core only reached byte 151 |
+| Cores never closed up; cloud read as gas | extinction 0.0055 /m, with a comment claiming 0.75 for 10 µm droplets — the comment contradicted its own number by 136x |
+| Rain as opaque white blocks | alpha was independent of apparent size, so a 7.7 cm hailstone at 5 m painted hundreds of solid pixels |
+| Tornado invisible while HUD said "TORNADO mature" | visible funnel radius was `coreR * 0.34` where `coreR` is the *mesocyclone* RMW (~360 m), giving a 270 m wide x 140 m tall disc; and the dust whirl was gated on the condensation drop fraction, which needs ~40 m/s, so every EF0 drew nothing |
+| Hard blown-out band at the horizon | sky ramp authored as display colours but fed to ACES; horizon blue 0.92 tones to sRGB 0.90 |
+| Overcast sky brighter than clear sky | haze colour sat above the clear-sky ramp |
+| Cloud interiors washed to flat white | cloud sky ambient used the same too-bright scale against a sun radiance of 3.15 |
+| Ground a field of dark swords on a flat plane | 15 000 blades over a 170 m patch is 0.5/m2 against 1000-5000 in a real meadow, and each blade was 62 cm — a 120 px spike at 3 m |
+| Meadow rendered silver-grey | `GRASS_FRAG` wrote sRGB-ish values straight out, then the composite applied ACES + 1/2.2 gamma, double-encoding a green of 0.42 up to 0.68 |
+
+## Still open
+
+- **Vegetation ignores the storm shadow.** The blades use `uAmbientDim` but are not darkened by the
+  cloud above them, so they stay bright while the ground goes dark.
+- **Tornado intensity plateaus at EF0 (w ≈ 16-19 m/s).** `targetV = (11 + 84·strengthFrac^1.25) ×
+  stretchFactor × coreBoost` with `strengthFrac ≈ 0.35` and `stretchFactor` pinned at its 0.35
+  floor lands around 19 m/s and never climbs, across every tornado in a 40-minute supercell. A
+  funnel that never gets past 20 % descent is *physically right* for that wind, so the renderer is
+  now honest about it — but the intensity model itself probably under-represents real supercells.
+- **Rainshafts are only visible as falling streaks**, not as a volumetric curtain with a defined
+  base and sunlit shafts. The volume texture has a precipitation channel; the raymarch uses it
+  weakly (`SIGMA_PRECIP = 0.00019`, i.e. essentially transparent).
+- **`advance()` in the debug hook** passes speed 600 to reach useful sim times quickly; physics
+  results match the bench at speed 12, but it is a debug path, not a shipping one.
+
+## How to check
+
+See `docs/headless-rendering.md`. The short version:
+
+```bash
+bash scripts/headless/setup.sh
+LD_LIBRARY_PATH=/tmp/stublibs /tmp/chromium --headless=new --no-sandbox \
+  --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader \
+  --disable-dev-shm-usage --remote-debugging-port=9222 --user-data-dir=/tmp/cprofile about:blank &
+npm run dev &
+node scripts/headless/shot.mjs --t 2400 --cam "25046,1.7,13441,0,0.04" --out /tmp/a.png
+```
+
+Kill the browser before running `runSimBench.mjs`: it competes for CPU and inflates p99 from
+~70 ms to ~111 ms without changing any physics result.
