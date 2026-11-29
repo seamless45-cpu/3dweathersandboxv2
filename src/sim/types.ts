@@ -383,6 +383,8 @@ export interface RenderQualitySettings {
   tier: QualityTier;
   raymarchSteps: number; // 32 .. 96
   volumetricScale: number; // 0.45 .. 0.85 resolution scale of raymarch pass
+  /** FXAA blend factor for the composite pass, 0 disables it. */
+  fxaaStrength: number;
   gridResolutionMode: 'standard' | 'high';
   enableShadows: boolean;
   enableTemporalAccum: boolean;

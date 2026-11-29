@@ -3,6 +3,18 @@ import { PerformanceMetrics, QualityTier, RenderQualitySettings } from './types'
 interface TierPreset {
   raymarchSteps: number;
   volumetricScale: number;
+  /**
+   * FXAA blend factor for the composite pass.
+   *
+   * Anti-aliasing is a full-screen post filter, so its cost is proportional to resolution rather
+   * than to scene complexity, and it cannot be amortised by temporal reprojection the way the
+   * volumetrics are. The low tier therefore runs a weaker blend: at 0.42 volumetric scale the
+   * render target is already soft enough that the clouds hide most aliasing, and the pixels the
+   * filter would spend taps on are the ones hardest to see. Everything above medium gets the full
+   * strength, because there the aliased terrain and funnel silhouettes are the dominant visual
+   * artefact.
+   */
+  fxaaStrength: number;
 }
 
 /**
@@ -17,10 +29,10 @@ interface TierPreset {
  * frame time, since the volume pass is the most expensive thing on the GPU.
  */
 const TIER_PRESETS: Record<QualityTier, TierPreset> = {
-  ultra: { raymarchSteps: 76, volumetricScale: 0.72 },
-  high: { raymarchSteps: 58, volumetricScale: 0.6 },
-  medium: { raymarchSteps: 44, volumetricScale: 0.5 },
-  low: { raymarchSteps: 32, volumetricScale: 0.42 },
+  ultra: { raymarchSteps: 76, volumetricScale: 0.72, fxaaStrength: 1.0 },
+  high: { raymarchSteps: 58, volumetricScale: 0.6, fxaaStrength: 0.9 },
+  medium: { raymarchSteps: 44, volumetricScale: 0.5, fxaaStrength: 0.8 },
+  low: { raymarchSteps: 32, volumetricScale: 0.42, fxaaStrength: 0.5 },
 };
 
 /** Upper bound on the device pixel ratio, matching the engine's native cap. */
@@ -66,6 +78,7 @@ export class AdaptivePerformanceManager {
       tier: defaultTier,
       raymarchSteps: preset.raymarchSteps,
       volumetricScale: preset.volumetricScale,
+      fxaaStrength: preset.fxaaStrength,
       gridResolutionMode: 'standard',
       enableShadows: true,
       enableTemporalAccum: true,
@@ -123,6 +136,7 @@ export class AdaptivePerformanceManager {
     this.settings.tier = tier;
     this.settings.raymarchSteps = preset.raymarchSteps;
     this.settings.volumetricScale = preset.volumetricScale;
+    this.settings.fxaaStrength = preset.fxaaStrength;
     this.metrics.activeTier = tier;
     this.metrics.raymarchStepsActive = preset.raymarchSteps;
     this.metrics.volumetricScaleActive = preset.volumetricScale;

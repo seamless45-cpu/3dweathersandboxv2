@@ -793,6 +793,7 @@ export const COMPOSITE_POST_FRAG = /* glsl */ `
   uniform vec3 uCameraPos;
   uniform float uMotionBlur;
   uniform float uJitter;
+  uniform float uFxaaStrength;
 
   in vec2 vUv;
   out vec4 fragColor;
@@ -836,6 +837,60 @@ export const COMPOSITE_POST_FRAG = /* glsl */ `
     vec4 viewPos = uInvProj * ndc;
     viewPos /= viewPos.w;
     return (uInvView * vec4(viewPos.xyz, 1.0)).xyz;
+  }
+
+  // FXAA (Lottes, 2011), fast path.
+  //
+  // The scene is rendered to a target with MSAA off -- MSAA on a multi-target pass is expensive
+  // and the volumetrics resolve below screen resolution anyway -- which leaves every high-contrast
+  // silhouette (horizon, funnel against sky, lightning against cloud) hard-edged. That is the most
+  // visible difference between this renderer and a shipped one, so it is worth four texture taps.
+  //
+  // Edge detection runs on LINEAR HDR values, before tone mapping, deliberately: contrast is a
+  // ratio, so testing in linear space finds the edges that survive the tone curve. Testing after
+  // tonemapping finds a different set and misses bright rim highlights.
+  vec3 fxaa(vec2 uv, vec3 rgbM) {
+    const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+    vec2 rcp = 1.0 / uResolution;
+
+    float lumaM  = dot(rgbM, LUMA);
+    float lumaNW = dot(texture(uSceneTex, uv + vec2(-1.0, -1.0) * rcp).rgb, LUMA);
+    float lumaNE = dot(texture(uSceneTex, uv + vec2( 1.0, -1.0) * rcp).rgb, LUMA);
+    float lumaSW = dot(texture(uSceneTex, uv + vec2(-1.0,  1.0) * rcp).rgb, LUMA);
+    float lumaSE = dot(texture(uSceneTex, uv + vec2( 1.0,  1.0) * rcp).rgb, LUMA);
+
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+
+    // Relative contrast under ~1/8 is texture detail, not an edge. Skipping it is most of the
+    // saving and also avoids softening legitimate high-frequency detail.
+    if (lumaMax - lumaMin < max(0.0312, lumaMax * 0.125)) return rgbM;
+
+    // Dominant gradient direction, which tells us how far it is worth searching along the edge.
+    vec2 dir = vec2(
+      -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+       ((lumaNW + lumaSW) - (lumaNE + lumaSE))
+    );
+
+    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 1.0 / 128.0);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * rcp;
+
+    // Narrow tap pair first: the conservative estimate that hugs the edge.
+    vec3 rgbA = 0.5 * (
+      texture(uSceneTex, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+      texture(uSceneTex, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+    );
+    // Wider pair, blended in only if it stays inside the local luma range. That guard is what
+    // stops FXAA from dissolving thin bright structures such as lightning channels.
+    vec3 rgbB = rgbA * 0.5 + 0.25 * (
+      texture(uSceneTex, uv + dir * -0.5).rgb +
+      texture(uSceneTex, uv + dir *  0.5).rgb
+    );
+
+    float lumaB = dot(rgbB, LUMA);
+    vec3 result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    return mix(rgbM, result, uFxaaStrength);
   }
 
   void main() {
@@ -906,6 +961,12 @@ export const COMPOSITE_POST_FRAG = /* glsl */ `
         combined = mix(combined, blurred * volFinal.a + volFinal.rgb, blendAmt);
       }
     }
+
+    // Anti-alias the scene only: the volumetric result is already a soft field of accumulated
+    // samples with no hard edges, so filtering it would cost bandwidth and blur ray-march detail.
+    // Adding the delta swaps in the anti-aliased scene while leaving the volumetric term untouched.
+    vec3 sceneRgb = texture(uSceneTex, vUv).rgb;
+    combined += fxaa(vUv, sceneRgb) - sceneRgb;
 
     vec3 mapped = acesToneMap(combined * uExposure);
     mapped = pow(mapped, vec3(1.0 / 2.2));
