@@ -366,6 +366,7 @@ export class AtmosphericSceneEngine {
         uCameraPos: { value: new THREE.Vector3() },
         uMotionBlur: { value: 0.0 },
         uJitter: { value: 0.0 },
+        uFxaaStrength: { value: 1.0 },
       },
     });
 
@@ -789,6 +790,10 @@ export class AtmosphericSceneEngine {
     cu.uMotionBlur.value = settings.enableMotionBlur
       ? Math.max(0, Math.min(3.5, settings.motionBlurIntensity))
       : 0.0;
+    // Anti-aliasing strength follows the quality tier. Zero is a legitimate value here (it is the
+    // "off" state), so this clamps rather than falling back to a default -- a caller that
+    // deliberately disables the filter should get no filter, not a surprise default of one.
+    cu.uFxaaStrength.value = Math.min(1, Math.max(0, settings.fxaaStrength ?? 1));
     // Reprojection is now genuinely motion-compensated, so history can carry much more weight
     // than the old same-UV resample could without ghosting. That is what lets the volume pass
     // run at a fraction of output resolution and still converge to the same image.
