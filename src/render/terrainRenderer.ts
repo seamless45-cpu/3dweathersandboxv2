@@ -274,7 +274,7 @@ const GRASS_VERT = /* glsl */ `
 
   void main() {
     // Recenter grass patch modulo tile around ground observer so walking anywhere on meadow stays lush!
-    float patchSpan = 170.0;
+    float patchSpan = 55.0;
     vec2 relXZ = mod(aOffset.xz - uObserverPos.xz + patchSpan * 0.5, patchSpan) - patchSpan * 0.5;
     vec2 worldXZ = uObserverPos.xz + relXZ;
 
@@ -291,7 +291,7 @@ const GRASS_VERT = /* glsl */ `
     float nearFade = smoothstep(0.6, 3.2, dist);
     vDistFade = rimFade * nearFade;
 
-    vHeightFrac = clamp(position.y / 0.62, 0.0, 1.0);
+    vHeightFrac = clamp(position.y / 0.34, 0.0, 1.0);
     float windSpeed = length(uWindXZ);
     vec2 windDir = windSpeed > 0.01 ? uWindXZ / windSpeed : vec2(0.7, 0.7);
 
@@ -402,7 +402,15 @@ export class GroundEnvironmentRenderer {
       },
     });
 
-    this.grassMesh = this.buildInstancedGrass(15000);
+        // Density and blade height have to be chosen together.
+    //
+    // 15 000 blades over a 170 m patch is 0.5 per square metre, against 1000-5000 tillers in a
+    // real meadow -- so at any height the field rendered as isolated spikes on a flat plane rather
+    // than as grass. Raising the count to a physically honest number would be millions of
+    // instances, which this scene cannot afford, so the patch is made smaller instead: the same
+    // budget concentrated where blades resolve individually. 60 000 over ~55 m is ~20 per m2,
+    // which reads as a mat close up and fades into the terrain texture beyond.
+    this.grassMesh = this.buildInstancedGrass(60000);
     this.grassMesh.frustumCulled = false;
   }
 
@@ -503,12 +511,16 @@ export class GroundEnvironmentRenderer {
   private buildInstancedGrass(count: number): THREE.Mesh {
     // 3-segment tapered grass blade
     const bladeGeom = new THREE.InstancedBufferGeometry();
+    // 34 cm tall, 4 cm at the base. The previous blade was 62 cm, which at three metres from a
+    // 1.7 m eye subtends ~120 px -- an individual spike filling a tenth of the screen. Nose-height
+    // meadow grass in the plains is closer to 30-45 cm, and at that size a dense field reads as
+    // a surface with texture rather than a set of isolated objects.
     const vertices = new Float32Array([
-      -0.035, 0.0, 0.0,
-       0.035, 0.0, 0.0,
-      -0.024, 0.28, 0.0,
-       0.024, 0.28, 0.0,
-       0.0,   0.62, 0.015,
+      -0.020, 0.0, 0.0,
+       0.020, 0.0, 0.0,
+      -0.014, 0.17, 0.0,
+       0.014, 0.17, 0.0,
+       0.0,    0.34, 0.01,
     ]);
     const indices = [0, 1, 2, 1, 3, 2, 2, 3, 4];
     bladeGeom.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
@@ -524,12 +536,12 @@ export class GroundEnvironmentRenderer {
       return (seed - 1) / 2147483646;
     };
 
-    const span = 170.0;
+    const span = 55.0;
     for (let i = 0; i < count; i++) {
       offsets[i * 3] = (nextRand() - 0.5) * span;
       offsets[i * 3 + 1] = 0;
       offsets[i * 3 + 2] = (nextRand() - 0.5) * span;
-      scales[i] = 0.65 + nextRand() * 0.85;
+      scales[i] = 0.72 + nextRand() * 0.68;
       phases[i] = nextRand() * Math.PI * 2.0;
     }
 
