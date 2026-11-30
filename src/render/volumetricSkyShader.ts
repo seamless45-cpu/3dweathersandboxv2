@@ -59,6 +59,14 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
   uniform float uPrecipFallSpeed;
   /** 0..1 frozen share, which changes how the shaft scatters and how fast it falls. */
   uniform float uFrozenShare;
+  /**
+   * Global multiplier on the rain-shaft density.
+   *
+   * Exposed so the shaft can be dialled from the console and probed headlessly rather than
+   * recompiled: how opaque a shaft *should* be is a judgement call that needs looking at, and a
+   * rebuild-and-screenshot loop is ten minutes per iteration under SwiftShader.
+   */
+  uniform float uShaftDensity;
   uniform float uDomainSize;
   uniform float uMaxAlt;
   uniform int uMaxSteps;
@@ -361,7 +369,7 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       // Frozen shafts are less dense-looking per unit mass: snow scatters in every direction
       // and reads as a bright diffuse veil, whereas rain reads as a dark refractive curtain.
       float frozenGain = mix(1.0, 0.72, uFrozenShare);
-      precipDensity = basePrecip * curtain * striation * 0.30 * frozenGain;
+      precipDensity = basePrecip * curtain * striation * 0.30 * frozenGain * uShaftDensity;
     }
 
     return vec4(cloudDensity, precipDensity, iceFrac, raw.a);
@@ -639,22 +647,43 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
         // thinness -- a deep core has almost none, an edge has plenty.
         float silverLining = forwardPeak * pow(max(0.0, lightVis), 1.4) * (1.0 - cloudD * 0.55);
 
-        vec3 diffuse = lightRadiance * lightVis * phase * powder * 1.95;
-        vec3 forward = lightRadiance * silverLining * 2.6;
-        // Backlit rain shafts glow: large drops forward-scatter strongly, so a shaft between
-        // the observer and the light source lights up instead of going flat black.
-        forward += lightRadiance * lightVis * pow(max(0.0, cosTheta), 6.0) * precipD * 0.55;
-        vec3 direct = diffuse + forward;
-        vec3 lightningGlow = evaluateBoltIllumination(pos, localFlash);
+        // ---- Separate the two media ---------------------------------------------------------
+        //
+        // Rain and cloud are not the same scattering problem, and treating them as one is what
+        // turned every rain shaft into a white column. The two differ by an order of magnitude in
+        // both albedo and phase:
+        //
+        //   * cloud droplets (r ~ 10 um) scatter almost isotropically with a very high single
+        //     scattering albedo, so a cloud core is bright white;
+        //   * raindrops (r ~ 250 um) scatter strongly forward with a *low* effective albedo once
+        //     multiple scattering is accounted for, so a shaft reads as grey-blue and -- crucially
+        //     -- is generally DARKER than the sky it hides, because it replaces bright sky light
+        //     with light scattered from a narrow forward cone.
+        //
+        // The previous code gave a shaft the cloud's white albedo (0.98), the cloud's phase
+        // lobe and the cloud's 1.95 gain, then added a forward glow on top. A 34 mm/h shaft
+        // therefore rendered brighter than the overcast sky behind it, which is why the tornado
+        // standing inside one was invisible: the funnel was drawn first and then buried under a
+        // white curtain that had no business being white.
+        float extCloud = cloudD * SIGMA_CLOUD;
+        float extPrecip = precipD * SIGMA_PRECIP;
+        float cloudShare = extCloud / max(1e-6, extCloud + extPrecip);
 
-        // Blend crisp white-slate cloud scattering with misty gray-blue rain shaft scattering
-        vec3 rainAlbedo = mix(vec3(0.40, 0.45, 0.53), vec3(0.80, 0.85, 0.92), uFrozenShare);
-        vec3 mediumAlbedo = mix(
-          vec3(0.98, 0.98, 1.0),
-          rainAlbedo,
-          clamp(precipD / max(0.01, cloudD * 0.55 + precipD), 0.0, 0.9)
-        );
-        vec3 voxelScattering = mediumAlbedo * (ambient + direct + lightningGlow);
+        // Cloud term: unchanged, it was already calibrated for cumulonimbus.
+        vec3 cloudDiffuse = lightRadiance * lightVis * phase * powder * 1.95;
+        vec3 cloudForward = lightRadiance * silverLining * 2.6;
+        vec3 cloudScatter = vec3(0.98, 0.98, 1.0) * (ambient + cloudDiffuse + cloudForward
+          + evaluateBoltIllumination(pos, localFlash));
+
+        // Rain term. Low albedo, narrow forward lobe, and a dimmer ambient: a shaft occludes
+        // skylight (it is grey), and only picks up brightness when the sun is actually behind it.
+        vec3 rainAlbedo = mix(vec3(0.30, 0.33, 0.38), vec3(0.62, 0.66, 0.72), uFrozenShare);
+        float rainBacklight = pow(max(0.0, cosTheta), 10.0) * lightVis;
+        vec3 rainDirect = lightRadiance * rainBacklight * 0.85;
+        vec3 rainScatter = rainAlbedo * (ambient * 0.55 + rainDirect
+          + evaluateBoltIllumination(pos, localFlash) * 0.7);
+
+        vec3 voxelScattering = mix(rainScatter, cloudScatter, cloudShare);
 
         // Analytical energy-conserving step integration
         vec3 integScatter = voxelScattering * (1.0 - stepTrans);
@@ -837,6 +866,22 @@ export const COMPOSITE_POST_FRAG = /* glsl */ `
   uniform float uMotionBlur;
   uniform float uJitter;
   uniform float uFxaaStrength;
+  /**
+   * Distance from the camera to the far face of the volumetric raymarch volume, in metres.
+   *
+   * The volumetric pass marches a box around the camera and has no idea what scene geometry sits
+   * inside it, so its transmittance/inscatter pair is only valid *up to* the nearest opaque
+   * surface. Without this the cloud and rain behind a tornado were composited over the tornado:
+   * scene * T + S applies the volumetric result to whatever the scene pass drew, no matter how
+   * close that object was. That is what buried the condensation funnel under a veil of grey and
+   * left it visible only as a faint outline -- a compositing bug, not a shading one.
+   *
+   * uVolFar is the extent used to normalise depth; uDepthEnabled is 0 on the first frame or
+   * when no depth texture is attached.
+   */
+  uniform float uVolNear;
+  uniform float uVolFar;
+  uniform float uDepthEnabled;
 
   in vec2 vUv;
   out vec4 fragColor;
@@ -962,6 +1007,33 @@ export const COMPOSITE_POST_FRAG = /* glsl */ `
 
     float centerDepth = texture(uDepthTex, vUv).r;
     vec3 scene = texture(uSceneTex, vUv).rgb;
+
+    // ---- Clip the volume at the nearest opaque surface -----------------------------------
+    //
+    // volFinal accumulates a *complete* march through the box, so it implicitly assumes the
+    // ray continues to the far boundary. Where scene geometry is nearer than that, the part of
+    // the volume behind the surface must not be applied over it, and -- critically -- the part in
+    // *front* of the surface still must. Rescaling transmittance by the fraction of the march that
+    // lies behind the surface keeps both: a foreground object stays crisply drawn and its own
+    // near-field haze still falls on it.
+    if (uDepthEnabled > 0.5) {
+      // Reconstruct the view distance of the opaque surface. centerDepth is NDC z in [0,1].
+      // Linearise: for a standard perspective projection, z_view = -near*far / ((far-near)*z - far).
+      // Rather than plumb near/far through, use the world reconstruction the shader already has.
+      vec3 surfWorld = worldFromDepth(vUv, centerDepth);
+      float surfDist = length(surfWorld - uCameraPos);
+      // Fraction of the volumetric march that is behind the surface, in [0,1].
+      float behind = clamp((surfDist - uVolNear) / max(1.0, uVolFar - uVolNear), 0.0, 1.0);
+      // transmittance through the *visible* prefix of the ray. T_total = exp(-tau_total), so the
+      // prefix transmittance is T^(behind fraction) when tau is roughly uniform along the ray,
+      // and the inscatter of that prefix is the same fraction of the total inscatter. Both are
+      // approximations, but they are continuous in depth, which matters far more than accuracy
+      // here: a hard cutoff would band the horizon.
+      float tPrefix = pow(clamp(volFinal.a, 1e-4, 1.0), behind);
+      vec3 sPrefix = volFinal.rgb * (1.0 - tPrefix) / max(1e-4, 1.0 - volFinal.a);
+      volFinal = vec4(sPrefix, tPrefix);
+    }
+
     vec3 combined = scene * volFinal.a + volFinal.rgb;
 
     // ---- Per-pixel camera motion blur ---------------------------------------------------

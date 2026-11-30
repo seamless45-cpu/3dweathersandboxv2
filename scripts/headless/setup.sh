@@ -44,16 +44,23 @@ for line in out.splitlines():
     if not line.strip().endswith(tuple('0123456789')) and '@' not in line:
         pass
     tok = line.strip().split()[-1] if line.strip() else ''
-    if '@' not in tok:
+    if '@' in tok:
+        name, ver = tok.split('@', 1)
+    else:
+        # libnspr4 symbols are imported *unversioned* (PR_Init, PR_Now, ...), so a generator that
+        # only looks at versioned imports silently produces an empty libnspr4 and Chromium fails
+        # to load with "libnspr4.so: cannot open shared object file" -- which is what happened,
+        # and which reads like a missing file rather than like a bug in this script.
+        name, ver = tok, None
+    if not name:
         continue
-    name, ver = tok.split('@', 1)
     if not name.isidentifier() and not name.replace('_', '').isalnum():
         continue
-    if ver.startswith('NSSUTIL'):
+    if name.startswith('PR_'):
+        groups['nspr4'][name] = ver or 'NSPR_4.0'
+    elif ver and ver.startswith('NSSUTIL'):
         groups['nssutil3'][name] = ver
-    elif name.startswith('PR_'):
-        groups['nspr4'][name] = ver
-    elif ver.startswith('NSS_'):
+    elif ver and ver.startswith('NSS_'):
         groups['nss3'][name] = ver
 for lib, syms in groups.items():
     src = ['#include <stdint.h>', '/* Generated: inert stubs so Chromium can start without system NSS. */', '']
@@ -66,7 +73,7 @@ for lib, syms in groups.items():
             src.append(f'__asm__(".symver {n},{n}@{ver}");')
     open(os.path.join(prefix, f'{lib}.c'), 'w').write('\n'.join(src) + '\n')
     open(os.path.join(prefix, f'{lib}.map'), 'w').write('\n'.join(f'{v} {{ }};' for v in nodes) + '\n')
-    print(f'  lib{lib}: {sum(len(v) for v in syms.values()) and len(syms)} symbols')
+    print(f'  lib{lib}: {len(syms)} symbols')
 PY
 }
 

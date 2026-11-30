@@ -27,11 +27,24 @@ here so the next visual pass starts from what is known rather than re-deriving i
   floor lands around 19 m/s and never climbs, across every tornado in a 40-minute supercell. A
   funnel that never gets past 20 % descent is *physically right* for that wind, so the renderer is
   now honest about it — but the intensity model itself probably under-represents real supercells.
-- **Rainshafts are only visible as falling streaks**, not as a volumetric curtain with a defined
-  base and sunlit shafts. The volume texture has a precipitation channel; the raymarch uses it
-  weakly (`SIGMA_PRECIP = 0.00019`, i.e. essentially transparent).
+- **Rainshafts still need a defined base and sunlit shafts.** They are now a genuine volumetric
+  curtain rather than a white wash: the raymarch used to give rain voxels the *cloud* albedo,
+  phase lobe and gain, so every shaft rendered brighter than the sky behind it and buried the
+  tornado standing in it. Rain and cloud now scatter separately, mixed by extinction share. What is
+  still missing is a hardened base and shafts that light up only when the sun is genuinely behind
+  them; `SIGMA_PRECIP = 0.00019` is also on the low side for a 34 mm/h core.
 - **`advance()` in the debug hook** passes speed 600 to reach useful sim times quickly; physics
   results match the bench at speed 12, but it is a debug path, not a shipping one.
+
+## Recently fixed
+
+- **Tornado was invisible.** Four independent causes -- missing depth write, rain scattering like
+  cloud, an over-bright lightning term, and world-space helical banding. See
+  [funnel-visibility.md](funnel-visibility.md) for the analysis and the traps hit while chasing it.
+- **Aerial camera framing.** `setCamera` was silently discarded when the controller sat in orbit
+  mode, so every diagnostic capture framed the wrong place.
+- **Shaft density control.** `uShaftDensity` scales the precipitation curtain, exposed through
+  `debug3d().volMat` for A/B capture.
 
 ## How to check
 
