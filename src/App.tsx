@@ -232,6 +232,12 @@ export function App() {
           tornadoGroup: engine.tornadoGroupDebug,
           camera: engine.cameraDebug,
           volMat: engine.volCloudMatDebug,
+          // The packed volume texture *is* the cloud field the renderer marches through, so
+          // reading it back is the only way to distinguish "the sim never produced any rain"
+          // from "the shader does not render the rain the sim produced". Both look identical
+          // on screen: an empty sky.
+          grid: coordinator.grid,
+          coordinator,
         }),
         THREE,
         // Synchronous re-render, for headless canvas readback.

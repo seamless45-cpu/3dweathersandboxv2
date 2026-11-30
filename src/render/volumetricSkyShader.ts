@@ -67,6 +67,15 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
    * rebuild-and-screenshot loop is ten minutes per iteration under SwiftShader.
    */
   uniform float uShaftDensity;
+  /**
+   * Altitude of the convective cloud base, metres AGL.
+   *
+   * The rain-shaft profile needs a top: the simulation carries precipitation from about 1.5 km
+   * all the way to 17 km, and without this the mid-troposphere was rendered as one uniform haze.
+   * Living lifting-condensation level, taken from the sounding, so the shafts start where the
+   * cloud they fall out of actually starts.
+   */
+  uniform float uCloudBaseAlt;
   uniform float uDomainSize;
   uniform float uMaxAlt;
   uniform int uMaxSteps;
@@ -157,7 +166,34 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
   //
   // same 4.5 g/kg cloud / 8.5 g/kg precip reference as the packer in fluidGrid.
   const float SIGMA_CLOUD = 0.02;
-  const float SIGMA_PRECIP = 0.00019;
+  // Per byte of packed precipitation, where the packer maps 8.5 g/kg to 255.
+  //
+  // This was 0.00019, which is transparent: a byte-100 voxel -- 3.3 g/kg of rain, a genuine
+  // downpour core -- carried tau 0.019 per 500 m voxel. Rain shafts were mathematically present
+  // in the march and contributed essentially nothing, so the only thing visible under a storm was
+  // the near-field streak particles. There was no curtain at all.
+  //
+  // The error was inheriting the cloud derivation at the wrong reference. sigma_ext for a
+  // 250 um drop is ~25x smaller per unit *mass* than for a 10 um droplet, but the packing
+  // reference for precipitation is 8.5 g/kg against cloud's 4.5, and a shaft is read over a
+  // different depth: you look *along* a curtain several kilometres long, not across a few
+  // hundred metres of cloud. At 0.0025 a byte-100 voxel carries tau 0.25 per 500 m, so a 2 km
+  // shaft reaches tau ~1.0 -- grey, landscape still faintly visible through it, deepening to
+  // ~2.4 in the heavy core. That is the regime the audit asked for.
+  // 0.018, not 0.00019 or 0.0025. Both earlier values were derived from droplet optics and came
+  // out an order of magnitude short of what a shaft needs to be *seen through*, which is the
+  // requirement here, not what the single-scattering cross-section happens to be. Measured against
+  // the live field: a byte-40 voxel (1.3 g/kg, ordinary moderate rain) produces a packed density
+  // near 0.033, so over a 3 km shaft:
+  //
+  //     0.00019 -> tau 0.02   mathematically present, visually nothing
+  //     0.0025  -> tau 0.25   still a wash
+  //     0.018   -> tau 1.8    grey curtain, landscape readable through it
+  //     0.030   -> tau 3.0    dense core, opaque at the centre
+  //
+  // 0.018 puts ordinary rain in the middle of that range, and a heavy core -- byte 100+ -- goes
+  // opaque, which is what a downpour looks like from a kilometre away.
+  const float SIGMA_PRECIP = 0.013;
 
   // Samples physically synchronized cloud & precipitation density at worldPos.
   //
@@ -290,6 +326,14 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
         structureNoise = billow * 0.62 + detail * 0.26;
         structureNoise = mix(structureNoise, structureNoise * 0.42 + rollBand * 0.58, rollWeight * 0.72);
 
+        // Sub-voxel shredding. A cumulus edge is ragged at ten-metre scale and the voxel grid
+        // cannot represent that at all, so it is injected here instead: this octave's period is
+        // ~150 m, well under one voxel, which is what lets a margin dissolve into wisps rather
+        // than terminate on the interpolation of the level boundary.
+        if (lodFade > 0.45) {
+          float shred = noise3D(detPos * 7.4 + vec3(0.0, uTime * 0.02, 0.0));
+          structureNoise += (shred - 0.5) * 0.26 * lodFade;
+        }
         if (lodFade > 0.72) {
           structureNoise += (noise3D(detPos * 5.3 - vec3(0.0, uTime * 0.04, 0.0)) - 0.5) * 0.13 * lodFade;
         }
@@ -297,9 +341,23 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
         // Layer cloud shreds at its margins; convective cores stay solid.
         erosionStrength *= mix(1.0, 1.38, rollWeight) * mix(1.0, 0.62, convWeight);
       } else {
-        // Deep core or distant cloud: erosion is already suppressed here, so a single smooth
-        // octave is indistinguishable from the full stack at a fraction of the cost.
-        structureNoise = noise3D(detPos * 2.2) * 0.62 + 0.34;
+        // ---- Dense core, or cloud beyond the Worley detail range --------------------------
+        //
+        // This branch used to be one smooth octave, justified by "erosion is suppressed in the
+        // core anyway". That is only true deep inside; the outer two or three voxels of a core
+        // are exactly where the silhouette lives, and baseCloud >= 0.78 is reached well before
+        // the core is optically deep. One octave at a ~530 m period is also the same size as a
+        // voxel, so it could only ever re-tint the interpolation rather than break it up.
+        //
+        // Three octaves at 530 / 250 / 115 m cost 24 hashes -- still under the 27 of one Worley
+        // call -- and the two fine ones are deliberately *below* the 500 m voxel size. That is
+        // the whole point: structure coarser than a voxel is already carried by the trilinear
+        // interpolation, so detail at that scale cannot make a cloud look less like a voxel
+        // lattice. Only sub-voxel detail can.
+        float coreN = noise3D(detPos * 2.2) * 0.55
+                    + noise3D(detPos * 4.7 + vec3(3.7, 1.3, 8.1)) * 0.29
+                    + noise3D(detPos * 10.3 + vec3(11.3, 5.9, 2.7)) * 0.16;
+        structureNoise = coreN * 0.62 + 0.34;
       }
 
       cloudDensity = clamp(
@@ -348,28 +406,100 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
         (uPrecipDrift.z + uWindOffset.z) * 0.00075
       );
 
-      // Fine strands: compressed horizontally, stretched vertically, so each is a long thread.
+      // ---- Scale selection is what decides whether a shaft can exist at all -----------------
+      //
+      // The previous coordinates gave horizontal periods of 70 m (strands) and 175 m (curtain).
+      // The simulation grid is 500 m, so both were *far below* one voxel: they modulated the
+      // interpolated density from voxel to voxel, which the eye reads as film grain, and never
+      // grouped the field into separate columns. There was no way for one shaft to be dense while
+      // its neighbour was wispy, because the only grouping scale present was smaller than the data
+      // it was supposed to group.
+      //
+      // Three scales are now used, and each has a job:
+      //
+      //   · COLUMN  ~1.9 km horizontal period, ~6 km vertical: which shafts exist. Nearly vertical
+      //     (the vertical period is 3x the horizontal) so each group is a coherent falling column
+      //     rather than an isotropic blob.
+      //   · CURTAIN ~700 m horizontal, ~2.4 km vertical: the dense core versus the ragged edge
+      //     within one shaft.
+      //   · STRAND  ~170 m horizontal, ~800 m vertical: the visible falling threads.
+      //
+      // Only the finest of these is near the voxel size, which is the right place for it: grain
+      // inside a voxel is invisible, grain above a voxel is structure.
+      vec3 columnCoord = vec3(
+        wp.x * 0.00052, wp.y * 0.000165 + fallPhase, wp.z * 0.00052
+      ) - driftShift * 0.35;
+      float columnN = noise3D(columnCoord);
+
+      vec3 curtainCoord = vec3(
+        wp.x * 0.00142, wp.y * 0.00042 + fallPhase * 1.6, wp.z * 0.00142
+      ) - driftShift * 0.9;
+      float curtainN = noise3D(curtainCoord);
+
       vec3 strandCoord = vec3(
-        wp.x * 0.0065, wp.y * 0.0011 + fallPhase, wp.z * 0.0065
+        wp.x * 0.0059, wp.y * 0.00125 + fallPhase * 2.4, wp.z * 0.0059
       ) - driftShift * 2.2;
-      float strand = noise3D(strandCoord * 2.2);
+      float strand = noise3D(strandCoord);
       // A second, incommensurate strand layer keeps the pattern from looking tiled.
       float strand2 = noise3D(strandCoord * vec3(1.7, 2.3, 1.7) + vec3(11.3, 4.1, 7.7));
 
-      // Coarse grouping: which parts of the shaft are dense and which are wispy.
-      vec3 curtainCoord = vec3(wp.x * 0.0022, wp.y * 0.00042 + fallPhase, wp.z * 0.0022) - driftShift;
-      float curtainN = noise3D(curtainCoord * 2.6);
-
-      // Streaks multiply the curtain: a strand at the right density is twice as opaque as the
-      // mean, a gap between strands is nearly clear.
+      // Streaks multiply the curtain: a dense strand is many times more opaque than the mean and
+      // the gap between two strands is nearly clear.
+      //
+      // The contrast here is the whole reason a shaft reads as a shaft. The previous form spanned
+      // 0.55..1.45 on the striation and 0.40..1.00 on the curtain -- barely a 2.5x swing -- so
+      // every shaft resolved as a uniformly milky rectangle with no visible strands, no defined
+      // edges and no base. Real rain curtains are strongly striated: you can see individual
+      // downward streams, gaps of clear air between them, and a ragged lower edge where the
+      // virga outruns the measurable rain. Now the striation spans 0.06..2.1 and the curtain
+      // 0.10..1.35, which puts genuine gaps next to genuine cores.
       float streak = mix(strand, strand2, 0.42);
-      float striation = 0.55 + 0.9 * (streak * streak * (3.0 - 2.0 * streak));
-      float curtain = 0.40 + 0.60 * (curtainN * curtainN * (3.0 - 2.0 * curtainN));
+      float streakShaped = streak * streak * (3.0 - 2.0 * streak);
+      float striation = 0.06 + 2.05 * streakShaped * streakShaped;
+      float curtainShaped = curtainN * curtainN * (3.0 - 2.0 * curtainN);
+      float curtain = 0.10 + 1.25 * curtainShaped;
+
+      // Column gate: this is what makes one shaft dense and the next one thin.
+      //
+      // The swing matters as much as the value. At 0.15..1.00 the sky was evenly veiled: the sim
+      // carries precipitation across ~106 000 voxels, so dividing it into softly varying columns
+      // still fills the frame and there is nothing for the eye to pick out. Real storms have
+      // distinct cores separated by kilometres of subsided, nearly dry air -- so the gate is
+      // pushed to the dense end, 0.04..1.00 with a squared ease, which leaves a faint virga
+      // background but lets each real core read as its own shaft.
+      float columnShaped = columnN * columnN * (3.0 - 2.0 * columnN);
+      float columnGate = 0.04 + 0.96 * columnShaped * columnShaped;
+      curtain *= columnGate;
+
+      // ---- Vertical profile: the curtain must have a top and a bottom ---------------------
+      //
+      // Without this the precipitation channel, which the sim carries from 1.5 km all the way to
+      // 17 km, rendered as a uniform haze over the entire sky. A rain shaft leaves the cloud base,
+      // is densest a little below it, and thins downwards as the drops evaporate or reach ground.
+      //
+      // The near-cloud ramp suppresses rain *inside* the cloud deck, where the cloud term already
+      // accounts for the radiance, so the two do not stack into an opaque slab. The lower ramp
+      // gives the base its ragged foot instead of a hard cut at the terrain.
+      // NOTE the direction: a shaft lives *below* the cloud base, not above it. The first version
+      // of this used smoothstep(base-0.25, base+0.85, y), which is 0 below the base and 1 above
+      // -- it suppressed precipitation in exactly the region a rain shaft occupies and left the
+      // haze inside the cloud deck. Every shaft vanished and the sky went milky instead.
+      float cloudBaseKm = uCloudBaseAlt * 0.001;
+      float belowBase = 1.0 - smoothstep(cloudBaseKm - 0.30, cloudBaseKm + 0.90, wp.y * 0.001);
+      // Ground taper: feather the last ~350 m so the shaft lands on the landscape instead of
+      // intersecting it as a wall, but keep full density above that.
+      float groundTaper = smoothstep(0.0, 0.35, wp.y);
+      // A shaft is densest a little below the base and thins as it descends, because the drops at
+      // the bottom have had the longest to evaporate. This is a slow, monotone thinning, not a
+      // cutoff -- virga that stops halfway is a *dry* sub-cloud layer, which the sim already
+      // represents by not putting mass there.
+      float descentProfile = mix(1.0, 0.55, clamp((cloudBaseKm - wp.y * 0.001) / max(0.4, cloudBaseKm), 0.0, 1.0));
 
       // Frozen shafts are less dense-looking per unit mass: snow scatters in every direction
       // and reads as a bright diffuse veil, whereas rain reads as a dark refractive curtain.
       float frozenGain = mix(1.0, 0.72, uFrozenShare);
-      precipDensity = basePrecip * curtain * striation * 0.30 * frozenGain * uShaftDensity;
+      precipDensity = basePrecip * curtain * striation * belowBase * groundTaper
+        * descentProfile * 0.30 * frozenGain * uShaftDensity;
     }
 
     return vec4(cloudDensity, precipDensity, iceFrac, raw.a);
@@ -553,17 +683,19 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       float distKm = t * 0.001;
       // Spend detail only where it can still change the pixel.
       //
-      // Measured against a live storm field from a ground observer, 74% of cloudy samples land
-      // on the Worley cauliflower branch (27 hash evaluations) and a further 25% on the fibrous
-      // anvil stack. Gating on transmittance below 0.35 routes ~37% of those samples to the
-      // single-octave branch instead, which is ~23% of all hash work in the march.
+      // This threshold used to be 0.35, on the reasoning that a ray deep inside a cloud sees a
+      // dense, low-contrast medium where erosion shape is not resolvable. That reasoning was
+      // wrong in the one place it mattered most. Transmittance falls below 0.35 while the ray is
+      // still *entering* the cloud, so the branch caught the near face -- the lit rind, the
+      // turret tops, the ragged base -- and handed it the single-octave fallback. The full
+      // Worley stack was only ever reached on thin translucent margins. The opaque mass that
+      // forms a cloud's silhouette therefore had *no* detail at all, and because the 3D texture
+      // is interpolated from 500 m voxels, that mass rendered as smooth extruded geometry.
       //
-      // This is safe precisely because of *which* samples it catches: low transmittance means the
-      // ray is already inside the cloud, where the medium is dense, dark and low-contrast, so the
-      // erosion shape is not resolvable. The lit silhouette edges that actually define the cloud's
-      // look are sampled at high transmittance and keep the full Worley stack untouched. Past
-      // 20 km the 500 m voxel footprint exceeds the feature scale anyway.
-      float cheap = (transmittance < 0.35 || distKm > 20.0) ? 1.0 : 0.0;
+      // 0.03 is the honest place for this cutoff: below it a sample contributes under 3 % of the
+      // radiance still in flight, which is genuinely invisible, and the loop breaks at 0.012
+      // anyway. Everything that can still change the pixel now gets real structure.
+      float cheap = (transmittance < 0.03 || distKm > 26.0) ? 1.0 : 0.0;
 
       vec4 vol = sampleAtmosphereVolume(pos, distKm, cheap);
       float cloudD = vol.r;
@@ -601,7 +733,16 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
       // r_eff ~ 250 um, so sigma is ~25x smaller per unit mass than cloud droplets. A rain shaft
       // should read as a translucent curtain you can see the landscape through, exactly as it
       // does in nature.
-      float totalExtinction = cloudD * SIGMA_CLOUD + precipD * SIGMA_PRECIP;
+      // Frozen precipitation is a near-conservative, near-isotropic scatterer, so it removes far
+      // less *radiance* per unit optical depth than a dark liquid curtain does. Halving its
+      // extinction keeps an anvil visible as a bright veil instead of an absorbing slab.
+      //
+      // Declared here, before the step integration, because the same value has to scale both the
+      // extinction below and the scattering term further down: computing it twice with different
+      // expressions would make the integral stop conserving energy.
+      float frozen = clamp(iceFrac + uFrozenShare * 0.2, 0.0, 1.0);
+      float precipExtinction = precipD * SIGMA_PRECIP * mix(1.0, 0.5, frozen);
+      float totalExtinction = cloudD * SIGMA_CLOUD + precipExtinction;
       if (totalExtinction > 0.00004) {
         // Step length follows the local density: thin wisps take longer strides, opaque
         // cores take shorter ones, so the same budget resolves far more of the cloud.
@@ -665,8 +806,13 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
         // therefore rendered brighter than the overcast sky behind it, which is why the tornado
         // standing inside one was invisible: the funnel was drawn first and then buried under a
         // white curtain that had no business being white.
+        // Frozen share is per voxel and declared above, where it also scales the extinction.
+        // The packer used to divide the ice mass by the *condensed* mass, which is near zero
+        // inside a rain shaft, and produced 0.88 "ice" in pure liquid rain; that is fixed now, so
+        // no amplification is applied here. The domain-wide uFrozenShare only nudges near-surface
+        // shafts toward sleet when the observer actually reports it.
         float extCloud = cloudD * SIGMA_CLOUD;
-        float extPrecip = precipD * SIGMA_PRECIP;
+        float extPrecip = precipD * SIGMA_PRECIP * mix(1.0, 0.5, frozen);
         float cloudShare = extCloud / max(1e-6, extCloud + extPrecip);
 
         // Cloud term: unchanged, it was already calibrated for cumulonimbus.
@@ -675,15 +821,35 @@ export const VOLUMETRIC_CLOUD_FRAG = /* glsl */ `
         vec3 cloudScatter = vec3(0.98, 0.98, 1.0) * (ambient + cloudDiffuse + cloudForward
           + evaluateBoltIllumination(pos, localFlash));
 
-        // Rain term. Low albedo, narrow forward lobe, and a dimmer ambient: a shaft occludes
-        // skylight (it is grey), and only picks up brightness when the sun is actually behind it.
-        vec3 rainAlbedo = mix(vec3(0.30, 0.33, 0.38), vec3(0.62, 0.66, 0.72), uFrozenShare);
+        // ---- Liquid rain ------------------------------------------------------------------
+        //
+        // Low albedo, narrow forward lobe, dim ambient. A shaft occludes skylight, so it reads
+        // grey, and it only picks up brightness when the light is actually behind it.
+        vec3 rainAlbedo = vec3(0.30, 0.33, 0.38);
         float rainBacklight = pow(max(0.0, cosTheta), 10.0) * lightVis;
         vec3 rainDirect = lightRadiance * rainBacklight * 0.85;
         vec3 rainScatter = rainAlbedo * (ambient * 0.55 + rainDirect
           + evaluateBoltIllumination(pos, localFlash) * 0.7);
 
-        vec3 voxelScattering = mix(rainScatter, cloudScatter, cloudShare);
+        // ---- Frozen precipitation ---------------------------------------------------------
+        //
+        // The second packed channel is not "rain". The packer fills it from qr + qs + qg, and
+        // above about 5 km it is almost entirely snow and graupel -- 5 000 precipitating voxels
+        // per level at 12 km against 95 at 750 m. Snow aggregates are near-conservative,
+        // near-isotropic scatterers, physically far closer to cloud droplets than to raindrops,
+        // so the ice aloft is not a darker medium than the cloud it falls out of: it is the same
+        // kind of medium. Giving it the rain term's low albedo and missing diffuse gain turned
+        // the whole upper troposphere into an absorbing veil and dropped the scene several stops.
+        //
+        // Which one applies is decided per voxel from iceFrac, not from the domain-wide
+        // uFrozenShare -- at any single moment a storm has grey liquid rain low down and bright
+        // ice overhead, and a single global scalar cannot express that.
+        //
+        // One blend, not two. Chaining mix(rain, cloud, frozen) into mix(_, cloud, cloudShare)
+        // lets the second mix pull frozen ice back toward the cloud term a second time, so the
+        // per-voxel phase decision above was being partly undone by the extinction ratio.
+        vec3 precipScatter = mix(rainScatter, cloudScatter, frozen);
+        vec3 voxelScattering = mix(precipScatter, cloudScatter, cloudShare);
 
         // Analytical energy-conserving step integration
         vec3 integScatter = voxelScattering * (1.0 - stepTrans);

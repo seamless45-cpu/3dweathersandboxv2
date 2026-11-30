@@ -27,16 +27,26 @@ here so the next visual pass starts from what is known rather than re-deriving i
   floor lands around 19 m/s and never climbs, across every tornado in a 40-minute supercell. A
   funnel that never gets past 20 % descent is *physically right* for that wind, so the renderer is
   now honest about it — but the intensity model itself probably under-represents real supercells.
-- **Rainshafts still need a defined base and sunlit shafts.** They are now a genuine volumetric
-  curtain rather than a white wash: the raymarch used to give rain voxels the *cloud* albedo,
-  phase lobe and gain, so every shaft rendered brighter than the sky behind it and buried the
-  tornado standing in it. Rain and cloud now scatter separately, mixed by extinction share. What is
-  still missing is a hardened base and shafts that light up only when the sun is genuinely behind
-  them; `SIGMA_PRECIP = 0.00019` is also on the low side for a 34 mm/h core.
+- **Rainshafts now read as curtains, but only when sunlit.** `SIGMA_PRECIP` was raised from
+  0.00019 to 0.013 and the noise scales were moved above and below the 500 m voxel. Shafts have a
+  base, striation and separable cores. What is still missing is directional response: a shaft does
+  not visibly brighten when the sun comes out behind it, because the forward-scatter lobe is applied
+  as a fixed power of `cosTheta` rather than against an actual light direction through the
+  curtain.
 - **`advance()` in the debug hook** passes speed 600 to reach useful sim times quickly; physics
   results match the bench at speed 12, but it is a debug path, not a shipping one.
 
 ## Recently fixed
+
+- **Clouds formed fixed, extruded-looking structures.** The detail branch was gated on
+  `transmittance < 0.35`, which excluded the opaque near face — the part that forms the silhouette
+  — and the fallback octave had a period equal to one voxel. See
+  [rainshafts-and-cloud-structure.md](rainshafts-and-cloud-structure.md).
+- **No visible rain shafts.** Four causes: sub-voxel noise scales, 2.5x contrast, an inverted
+  vertical profile, and extinction an order of magnitude too low. Same document.
+- **Whole scene darkened under a storm.** `iceFrac` was computed as a ratio over *cloud*
+  condensate, which is near zero inside a rain shaft, so pure liquid rain read as 88 % ice and was
+  rendered as opaque cloud. Same document.
 
 - **Tornado was invisible.** Four independent causes -- missing depth write, rain scattering like
   cloud, an over-bright lightning term, and world-space helical banding. See
