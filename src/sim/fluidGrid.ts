@@ -2799,15 +2799,29 @@ export class AtmosphericFluidGrid {
             if (pi > 255) pi = 255;
             const normCloud = cloudLut[ci];
             const normPrecip = precipLut[pi];
-            // Ice fraction is a property of the *cloud*, and the last thing that should decide
-            // it is ambient temperature: this is what the shader uses to switch between a
-            // cauliflower liquid surface and a fibrous crystalline one. It is computed from the
-            // actual ice and liquid masses, so it now also sees anvils (all ice) and a
-            // supercooled base (no ice) correctly.
-            const condensedForPhase = totCond + qsVal;
+            // Ice fraction describes what *all* the hydrometeors in this voxel are made of, not
+            // just the suspended cloud.
+            //
+            // It used to be (qi + qs*0.9) / (qc + qi + qs) -- a ratio over the condensed mass
+            // alone. In a rain shaft that denominator is the cloud condensate, which is ~0
+            // because the rain has already fallen out of the cloud that made it; the numerator is
+            // then a tiny qs remnant. Dividing two near-zero numbers produces a meaningless
+            // ratio, and it came out near 1.0: measured on a live storm, voxels at 1750 m with no
+            // cloud at all averaged iceFrac 0.88. The shader trusts this byte to decide whether a
+            // voxel is a grey liquid curtain or a bright ice veil, so almost every shaft was
+            // being drawn as bright opaque *cloud*, which darkened the whole scene.
+            //
+            // Including the precipitating categories in both parts of the ratio fixes it: a
+            // voxel full of rain is liquid, a voxel full of snow is ice, and the value is stable
+            // no matter how little suspended condensate is left. Graupel counts as ice but is
+            // rimed, so it is weighted below snow.
+            const phaseMass = totCond + qrVal + qsVal + qgVal;
+            const iceMass = qiVal + qsVal * 0.9 + qgVal * 0.55;
+            // The 0.02 g/kg floor is well above the 0.004 epsilon but far below any density that
+            // renders, so it only suppresses noise in near-empty voxels.
             const iceFrac =
-              condensedForPhase > 0.004
-                ? Math.min(255, (((qiVal + qsVal * 0.9) / condensedForPhase) * 255) | 0)
+              phaseMass > 0.02
+                ? Math.min(255, ((iceMass / phaseMass) * 255) | 0)
                 : 0;
             const normFlash = flash >= 1 ? 255 : (flash * 255) | 0;
 

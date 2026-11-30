@@ -344,6 +344,7 @@ export class AtmosphericSceneEngine {
         uPrecipFallSpeed: { value: 7.0 },
         uFrozenShare: { value: 0 },
         uShaftDensity: { value: 1 },
+        uCloudBaseAlt: { value: 1100 },
         uDomainSize: { value: DOMAIN_SIZE },
         uMaxAlt: { value: DOMAIN_MAX_ALT },
         uMaxSteps: { value: perfMgr.settings.raymarchSteps },
@@ -754,6 +755,11 @@ export class AtmosphericSceneEngine {
     this.precipDrift.z -= driftW * realDtSec * 4.5;
     vu.uPrecipDrift.value.copy(this.precipDrift);
     vu.uPrecipFallSpeed.value = Math.max(0.5, coordinator.observerPrecipFallSpeedMS ?? 7.0);
+    // Shafts start at the cloud base, so the rain profile needs the lifting-condensation level
+    // the sounding is actually producing. Clamped to a sane convective range: a stray 0 would
+    // put rain on the ground and a stray 9000 would put the cloud near the anvil.
+    const lcl = coordinator.observerLocalLcl;
+    vu.uCloudBaseAlt.value = Number.isFinite(lcl) ? Math.min(4200, Math.max(400, lcl)) : 1100;
     vu.uFrozenShare.value = coordinator.observerFrozenFraction ?? 0;
     vu.uMaxSteps.value = perfMgr.settings.raymarchSteps;
     vu.uCloudDetail.value = coordinator.config.cloudDetailScale;
