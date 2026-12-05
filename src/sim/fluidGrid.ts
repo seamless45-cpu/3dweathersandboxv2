@@ -213,6 +213,12 @@ export class AtmosphericFluidGrid {
   private uPrev: Float32Array;
   private vyPrev: Float32Array;
   private wPrev: Float32Array;
+  private uPredicted: Float32Array;
+  private vyPredicted: Float32Array;
+  private wPredicted: Float32Array;
+  private uReverse: Float32Array;
+  private vyReverse: Float32Array;
+  private wReverse: Float32Array;
   private pressure: Float32Array;
   private pressureNext: Float32Array;
   private divergence: Float32Array;
@@ -406,6 +412,13 @@ export class AtmosphericFluidGrid {
     this.uPrev = new Float32Array(this.totalCells);
     this.vyPrev = new Float32Array(this.totalCells);
     this.wPrev = new Float32Array(this.totalCells);
+    // MacCormack predictor and the reverse-advected estimate. See `advectVelocityField`.
+    this.uPredicted = new Float32Array(this.totalCells);
+    this.vyPredicted = new Float32Array(this.totalCells);
+    this.wPredicted = new Float32Array(this.totalCells);
+    this.uReverse = new Float32Array(this.totalCells);
+    this.vyReverse = new Float32Array(this.totalCells);
+    this.wReverse = new Float32Array(this.totalCells);
     this.pressure = new Float32Array(this.totalCells);
     this.pressureNext = new Float32Array(this.totalCells);
     this.divergence = new Float32Array(this.totalCells);
@@ -1139,6 +1152,78 @@ export class AtmosphericFluidGrid {
           const cGraupel = Math.min(1, (vGraupel * stepDt) / this.dy);
           const cSnow = Math.min(1, (vSnow * stepDt) / this.dy);
 
+          // ---- Horizontal displacement during the fall -------------------------------------
+          //
+          // Precipitation used to fall straight down and be advected separately, as though the
+          // two processes happened at different times. That is not merely an approximation of
+          // the real thing, it removes the mechanism that produces precipitation *bands*.
+          //
+          // A hydrometeor is carried horizontally by the wind for exactly as long as it takes to
+          // fall through a layer, so it follows a slanted trajectory. Because heavier categories
+          // fall faster, they spend less time in the layer and are displaced *less*: large drops
+          // and hail land near the source, light snow is carried far downwind. That differential
+          // sedimentation -- size sorting by the storm-relative wind -- is what separates a
+          // supercell's precipitation into the hail/first-rain zone, the heavy-rain core of the
+          // forward-flank downdraft, and the light trailing stratiform rain, and it is why a
+          // real storm's rain area is banded rather than a single symmetric blob around the
+          // updraft (Dawson et al. 2015; Loeffler & Kumjian 2020).
+          //
+          // Each category gets its own displacement, computed from its own fall time through the
+          // layer. The weighting is 0.5 because the parcel is not in the upper level for the
+          // whole crossing, and it accelerates as it empties out -- the midpoint is the
+          // consistent choice for a first-order upwind flux.
+          const uHere = this.u[id];
+          const wHere = this.w[id];
+          const fallTimeRain = (cRain * this.dy) / Math.max(0.3, vRain) * 0.5;
+          const fallTimeGraupel = (cGraupel * this.dy) / Math.max(0.3, vGraupel) * 0.5;
+          const fallTimeSnow = (cSnow * this.dy) / Math.max(0.3, vSnow) * 0.5;
+
+          // Convert to grid offsets, clamped so a fast hail core cannot jump more than one cell
+          // per step -- the same Courant discipline the vertical flux already follows.
+          const clampCell = (v: number): number => (v > 1 ? 1 : v < -1 ? -1 : v);
+          const dxRain = clampCell((uHere * fallTimeRain) / this.dx);
+          const dzRain = clampCell((wHere * fallTimeRain) / this.dz);
+          const dxGraupel = clampCell((uHere * fallTimeGraupel) / this.dx);
+          const dzGraupel = clampCell((wHere * fallTimeGraupel) / this.dz);
+          const dxSnow = clampCell((uHere * fallTimeSnow) / this.dx);
+          const dzSnow = clampCell((wHere * fallTimeSnow) / this.dz);
+
+          // Trilinear distribution of each category to the four horizontally adjacent cells one
+          // level down. Bilinear rather than nearest-neighbour: nearest-neighbour transport is
+          // what turns a smooth field into the blocky, cell-aligned mush this whole pass exists
+          // to avoid.
+          const deposit = (
+            field: Float32Array, targetY: number,
+            dxs: number, dzs: number, amount: number
+          ): void => {
+            if (iy <= 1) return;
+            const fx = dxs;
+            const fz = dzs;
+            // The destination cell must be inside the domain for every weight it receives.
+            const bx = ix + fx;
+            const bz = iz + fz;
+            const x0 = Math.floor(bx);
+            const z0 = Math.floor(bz);
+            const tx = bx - x0;
+            const tz = bz - z0;
+            const base = (zz: number, xx: number): number => zz * slice + nx * targetY + xx;
+            const x1 = x0 + 1;
+            const z1 = z0 + 1;
+            if (x0 < 0 || x1 >= nx || z0 < 0 || z1 >= this.nz) {
+              // Out of bounds: fall straight down rather than lose the mass off the edge.
+              field[row + ix - nx] += amount;
+              return;
+            }
+            const w00 = (1 - tx) * (1 - tz);
+            const w10 = tx * (1 - tz);
+            const w01 = (1 - tx) * tz;
+            const w11 = tx * tz;
+            field[base(z0, x0)] += amount * w00;
+            field[base(z0, x1)] += amount * w10;
+            field[base(z1, x0)] += amount * w01;
+            field[base(z1, x1)] += amount * w11;
+          };
+
           const below = row + ix - nx;
           const outRain = qr * cRain;
           const outGraupel = qg * cGraupel;
@@ -1149,6 +1234,12 @@ export class AtmosphericFluidGrid {
           this.qs[id] = qs - outSnow;
 
           if (iy > 1) {
+            deposit(this.qr, iy - 1, dxRain, dzRain, outRain);
+            deposit(this.qg, iy - 1, dxGraupel, dzGraupel, outGraupel);
+            deposit(this.qs, iy - 1, dxSnow, dzSnow, outSnow);
+          } else {
+            // At iy == 1 the flux lands on the surface and stays in the bottom level, where
+            // `stepGroundSaturation` reads it and the packer renders it as the shaft's foot.
             this.qr[below] += outRain;
             this.qg[below] += outGraupel;
             this.qs[below] += outSnow;
@@ -2012,6 +2103,189 @@ export class AtmosphericFluidGrid {
     const invDy = dt / dy;
     const invDz = dt / dz;
 
+    // ======================= MacCormack advection =============================
+    //
+    // What this replaces, and why it was the single biggest realism problem in the model.
+    //
+    // This used to be one trilinear semi-Lagrangian gather. That scheme is unconditionally
+    // stable but first-order, and its error takes the form of an effective *Laplacian*
+    // diffusion (McCalpin 1988). On a 500 m grid the diffusion coefficient is large enough that
+    // the velocity field is smoothed almost to the ambient sounding: measured on the shipped
+    // supercell at t=1500, the horizontal standard deviation of u across each level was
+    // 0.9-2.4 m/s against a mean speed of 12-29 m/s, and the peak updraft resolved in the grid
+    // was 17 m/s against a 42 m/s cell-model updraft. There was essentially no storm-scale
+    // structure in the wind field at all -- every gust, inflow jet and outflow surge was
+    // destroyed by the advection operator before it could be seen.
+    //
+    // MacCormack (Selle et al. 2008) recovers second-order accuracy with one extra gather:
+    //
+    //   1. predictor   p = A(q)                  forward semi-Lagrangian
+    //   2. reverse     r = A^R(p)                semi-Lagrangian, negated dt
+    //   3. correct     q' = p + (q - r) / 2
+    //
+    // BFECC does the same thing with three gathers; MacCormack needs two.
+    //
+    // The correction can overshoot, so the result is clamped to the extrema of the eight cells
+    // that the *predictor* gathered from. That is the standard limiter and it is what keeps the
+    // scheme from creating new maxima -- which is not a cosmetic concern: an unclamped
+    // correction grows the velocity until it becomes an instability.
+    //
+    // Note the reverse pass reuses the same `*Prev` buffers as the source field, so q is still
+    // intact when the correction reads it.
+
+    // ---- Pass 1: predictor, into the scratch arrays -------------------------------------
+    for (let iz = b.minIz; iz <= b.maxIz; iz++) {
+      const zOff = slice * iz;
+      for (let iy = b.minIy; iy <= b.maxIy; iy++) {
+        const row = zOff + nx * iy;
+        const ambU = this.ambU[iy];
+        const ambW = this.ambW[iy];
+        for (let ix = b.minIx; ix <= b.maxIx; ix++) {
+          const id = row + ix;
+          if (ix <= 0 || ix >= nx - 1 || iy <= 0 || iy >= this.ny - 1 || iz <= 0 || iz >= this.nz - 1) {
+            this.uPredicted[id] = ambU;
+            this.vyPredicted[id] = 0;
+            this.wPredicted[id] = ambW;
+            continue;
+          }
+          const srcX = ix - this.uPrev[id] * invDx;
+          const srcY = iy - this.vyPrev[id] * invDy;
+          const srcZ = iz - this.wPrev[id] * invDz;
+
+          let x0 = srcX | 0;
+          let y0 = srcY | 0;
+          let z0 = srcZ | 0;
+          if (x0 < 0) x0 = 0; else if (x0 > nxLimX) x0 = nxLimX;
+          if (y0 < 0) y0 = 0; else if (y0 > nyLim) y0 = nyLim;
+          if (z0 < 0) z0 = 0; else if (z0 > nzLim) z0 = nzLim;
+          let fx = srcX - x0;
+          let fy = srcY - y0;
+          let fz = srcZ - z0;
+          if (fx < 0) fx = 0; else if (fx > 1) fx = 1;
+          if (fy < 0) fy = 0; else if (fy > 1) fy = 1;
+          if (fz < 0) fz = 0; else if (fz > 1) fz = 1;
+
+          const mfx = 1 - fx;
+          const mfy = 1 - fy;
+          const mfz = 1 - fz;
+          const w000 = mfx * mfy * mfz;
+          const w100 = fx * mfy * mfz;
+          const w010 = mfx * fy * mfz;
+          const w110 = fx * fy * mfz;
+          const w001 = mfx * mfy * fz;
+          const w101 = fx * mfy * fz;
+          const w011 = mfx * fy * fz;
+          const w111 = fx * fy * fz;
+
+          const i000 = x0 + nx * y0 + slice * z0;
+          const i100 = i000 + 1;
+          const i010 = i000 + nx;
+          const i110 = i010 + 1;
+          const i001 = i000 + slice;
+          const i101 = i001 + 1;
+          const i011 = i001 + nx;
+          const i111 = i011 + 1;
+
+          this.uPredicted[id] =
+            this.uPrev[i000] * w000 + this.uPrev[i100] * w100 +
+            this.uPrev[i010] * w010 + this.uPrev[i110] * w110 +
+            this.uPrev[i001] * w001 + this.uPrev[i101] * w101 +
+            this.uPrev[i011] * w011 + this.uPrev[i111] * w111;
+          this.vyPredicted[id] =
+            this.vyPrev[i000] * w000 + this.vyPrev[i100] * w100 +
+            this.vyPrev[i010] * w010 + this.vyPrev[i110] * w110 +
+            this.vyPrev[i001] * w001 + this.vyPrev[i101] * w101 +
+            this.vyPrev[i011] * w011 + this.vyPrev[i111] * w111;
+          this.wPredicted[id] =
+            this.wPrev[i000] * w000 + this.wPrev[i100] * w100 +
+            this.wPrev[i010] * w010 + this.wPrev[i110] * w110 +
+            this.wPrev[i001] * w001 + this.wPrev[i101] * w101 +
+            this.wPrev[i011] * w011 + this.wPrev[i111] * w111;
+        }
+      }
+    }
+
+    // ---- Pass 2: reverse-advect the prediction ------------------------------------------
+    // Trajectory taken from the *predicted* velocity (the field that would exist at t+dt), and
+    // traced backwards from the same arrival cells with the sign of dt flipped.
+    for (let iz = b.minIz; iz <= b.maxIz; iz++) {
+      const zOff = slice * iz;
+      for (let iy = b.minIy; iy <= b.maxIy; iy++) {
+        const row = zOff + nx * iy;
+        const ambU = this.ambU[iy];
+        const ambW = this.ambW[iy];
+        for (let ix = b.minIx; ix <= b.maxIx; ix++) {
+          const id = row + ix;
+          if (ix <= 0 || ix >= nx - 1 || iy <= 0 || iy >= this.ny - 1 || iz <= 0 || iz >= this.nz - 1) {
+            this.uReverse[id] = ambU;
+            this.vyReverse[id] = 0;
+            this.wReverse[id] = ambW;
+            continue;
+          }
+          const srcX = ix + this.uPredicted[id] * invDx;
+          const srcY = iy + this.vyPredicted[id] * invDy;
+          const srcZ = iz + this.wPredicted[id] * invDz;
+
+          let x0 = srcX | 0;
+          let y0 = srcY | 0;
+          let z0 = srcZ | 0;
+          if (x0 < 0) x0 = 0; else if (x0 > nxLimX) x0 = nxLimX;
+          if (y0 < 0) y0 = 0; else if (y0 > nyLim) y0 = nyLim;
+          if (z0 < 0) z0 = 0; else if (z0 > nzLim) z0 = nzLim;
+          let fx = srcX - x0;
+          let fy = srcY - y0;
+          let fz = srcZ - z0;
+          if (fx < 0) fx = 0; else if (fx > 1) fx = 1;
+          if (fy < 0) fy = 0; else if (fy > 1) fy = 1;
+          if (fz < 0) fz = 0; else if (fz > 1) fz = 1;
+
+          const mfx = 1 - fx;
+          const mfy = 1 - fy;
+          const mfz = 1 - fz;
+          const w000 = mfx * mfy * mfz;
+          const w100 = fx * mfy * mfz;
+          const w010 = mfx * fy * mfz;
+          const w110 = fx * fy * mfz;
+          const w001 = mfx * mfy * fz;
+          const w101 = fx * mfy * fz;
+          const w011 = mfx * fy * fz;
+          const w111 = fx * fy * fz;
+
+          const i000 = x0 + nx * y0 + slice * z0;
+          const i100 = i000 + 1;
+          const i010 = i000 + nx;
+          const i110 = i010 + 1;
+          const i001 = i000 + slice;
+          const i101 = i001 + 1;
+          const i011 = i001 + nx;
+          const i111 = i011 + 1;
+
+          this.uReverse[id] =
+            this.uPredicted[i000] * w000 + this.uPredicted[i100] * w100 +
+            this.uPredicted[i010] * w010 + this.uPredicted[i110] * w110 +
+            this.uPredicted[i001] * w001 + this.uPredicted[i101] * w101 +
+            this.uPredicted[i011] * w011 + this.uPredicted[i111] * w111;
+          this.vyReverse[id] =
+            this.vyPredicted[i000] * w000 + this.vyPredicted[i100] * w100 +
+            this.vyPredicted[i010] * w010 + this.vyPredicted[i110] * w110 +
+            this.vyPredicted[i001] * w001 + this.vyPredicted[i101] * w101 +
+            this.vyPredicted[i011] * w011 + this.vyPredicted[i111] * w111;
+          this.wReverse[id] =
+            this.wPredicted[i000] * w000 + this.wPredicted[i100] * w100 +
+            this.wPredicted[i010] * w010 + this.wPredicted[i110] * w110 +
+            this.wPredicted[i001] * w001 + this.wPredicted[i101] * w101 +
+            this.wPredicted[i011] * w011 + this.wPredicted[i111] * w111;
+        }
+      }
+    }
+
+    // ---- Pass 3: correct, with a local-extrema clamp -------------------------------------
+    //
+    // The clamp bound is taken from the eight cells around the *predictor's* departure point,
+    // which are exactly the values that went into that interpolation. A corrected sample may not
+    // leave that range: outside it the correction is an extrapolation, and repeated extrapolation
+    // is how an unclamped MacCormack blows up. Where it would overshoot, the scheme falls back to
+    // the first-order prediction -- locally, not globally, so smooth regions keep the full gain.
     for (let iz = b.minIz; iz <= b.maxIz; iz++) {
       const zOff = slice * iz;
       for (let iy = b.minIy; iy <= b.maxIy; iy++) {
@@ -2026,25 +2300,17 @@ export class AtmosphericFluidGrid {
             this.w[id] = ambW;
             continue;
           }
+
+          // Departure cell of the predictor, recomputed to recover the clamp stencil.
           const srcX = ix - this.uPrev[id] * invDx;
           const srcY = iy - this.vyPrev[id] * invDy;
           const srcZ = iz - this.wPrev[id] * invDz;
-
-          // Resolve the source cell once and interpolate all three velocity components from
-          // the same eight neighbours. Three separate trilinear samples redo the floor/clamp/
-          // index arithmetic three times for identical coordinates, which dominated this pass.
           let x0 = srcX | 0;
           let y0 = srcY | 0;
           let z0 = srcZ | 0;
           if (x0 < 0) x0 = 0; else if (x0 > nxLimX) x0 = nxLimX;
           if (y0 < 0) y0 = 0; else if (y0 > nyLim) y0 = nyLim;
           if (z0 < 0) z0 = 0; else if (z0 > nzLim) z0 = nzLim;
-          let fx = srcX - x0;
-          let fy = srcY - y0;
-          let fz = srcZ - z0;
-          if (fx < 0) fx = 0; else if (fx > 1) fx = 1;
-          if (fy < 0) fy = 0; else if (fy > 1) fy = 1;
-          if (fz < 0) fz = 0; else if (fz > 1) fz = 1;
 
           const i000 = x0 + nx * y0 + slice * z0;
           const i100 = i000 + 1;
@@ -2055,38 +2321,30 @@ export class AtmosphericFluidGrid {
           const i011 = i001 + nx;
           const i111 = i011 + 1;
 
-          const mfx = 1 - fx;
-          const mfy = 1 - fy;
-          const mfz = 1 - fz;
-          // Trilinear weights, hoisted out of the per-field loop.
-          const w000 = mfx * mfy * mfz;
-          const w100 = fx * mfy * mfz;
-          const w010 = mfx * fy * mfz;
-          const w110 = fx * fy * mfz;
-          const w001 = mfx * mfy * fz;
-          const w101 = fx * mfy * fz;
-          const w011 = mfx * fy * fz;
-          const w111 = fx * fy * fz;
+          // Per-component min/max over the eight gathered cells.
+          let uMin = this.uPrev[i000], uMax = uMin;
+          let vMin = this.vyPrev[i000], vMax = vMin;
+          let wMin = this.wPrev[i000], wMax = wMin;
+          for (let k = 1; k < 8; k++) {
+            const j = k === 1 ? i100 : k === 2 ? i010 : k === 3 ? i110
+              : k === 4 ? i001 : k === 5 ? i101 : k === 6 ? i011 : i111;
+            const a = this.uPrev[j]; if (a < uMin) uMin = a; else if (a > uMax) uMax = a;
+            const b = this.vyPrev[j]; if (b < vMin) vMin = b; else if (b > vMax) vMax = b;
+            const c = this.wPrev[j]; if (c < wMin) wMin = c; else if (c > wMax) wMax = c;
+          }
 
-          const advU =
-            this.uPrev[i000] * w000 + this.uPrev[i100] * w100 +
-            this.uPrev[i010] * w010 + this.uPrev[i110] * w110 +
-            this.uPrev[i001] * w001 + this.uPrev[i101] * w101 +
-            this.uPrev[i011] * w011 + this.uPrev[i111] * w111;
-          const advV =
-            this.vyPrev[i000] * w000 + this.vyPrev[i100] * w100 +
-            this.vyPrev[i010] * w010 + this.vyPrev[i110] * w110 +
-            this.vyPrev[i001] * w001 + this.vyPrev[i101] * w101 +
-            this.vyPrev[i011] * w011 + this.vyPrev[i111] * w111;
-          const advW =
-            this.wPrev[i000] * w000 + this.wPrev[i100] * w100 +
-            this.wPrev[i010] * w010 + this.wPrev[i110] * w110 +
-            this.wPrev[i001] * w001 + this.wPrev[i101] * w101 +
-            this.wPrev[i011] * w011 + this.wPrev[i111] * w111;
+          // q' = p + (q - r) / 2
+          let cu = this.uPredicted[id] + 0.5 * (this.uPrev[id] - this.uReverse[id]);
+          let cv = this.vyPredicted[id] + 0.5 * (this.vyPrev[id] - this.vyReverse[id]);
+          let cw = this.wPredicted[id] + 0.5 * (this.wPrev[id] - this.wReverse[id]);
 
-          this.u[id] = ambU + (advU - ambU) * horizontalDamping;
-          this.vy[id] = advV * verticalDamping;
-          this.w[id] = ambW + (advW - ambW) * horizontalDamping;
+          if (cu < uMin) cu = this.uPredicted[id]; else if (cu > uMax) cu = this.uPredicted[id];
+          if (cv < vMin) cv = this.vyPredicted[id]; else if (cv > vMax) cv = this.vyPredicted[id];
+          if (cw < wMin) cw = this.wPredicted[id]; else if (cw > wMax) cw = this.wPredicted[id];
+
+          this.u[id] = ambU + (cu - ambU) * horizontalDamping;
+          this.vy[id] = cv * verticalDamping;
+          this.w[id] = ambW + (cw - ambW) * horizontalDamping;
         }
       }
     }

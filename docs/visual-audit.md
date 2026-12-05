@@ -22,6 +22,13 @@ here so the next visual pass starts from what is known rather than re-deriving i
 
 - **Vegetation ignores the storm shadow.** The blades use `uAmbientDim` but are not darkened by the
   cloud above them, so they stay bright while the ground goes dark.
+- **Microphysics is still one-moment.** Research is clear that two-moment schemes are what
+  produce genuinely broad trailing stratiform regions, because one-moment schemes over-evaporate
+  rain. This is now the largest single remaining realism gain, and it is a rewrite of
+  `microphysics.ts` rather than a tweak. Deferred deliberately.
+- **No surface energy balance.** The boundary layer is driven from the sounding, not from
+  sensible/latent surface fluxes with a skin temperature. Adding it would change every preset's
+  CAPE, so it needs its own pass.
 - **Tornado intensity plateaus at EF0 (w ≈ 16-19 m/s).** `targetV = (11 + 84·strengthFrac^1.25) ×
   stretchFactor × coreBoost` with `strengthFrac ≈ 0.35` and `stretchFactor` pinned at its 0.35
   floor lands around 19 m/s and never climbs, across every tornado in a 40-minute supercell. A
@@ -37,6 +44,18 @@ here so the next visual pass starts from what is known rather than re-deriving i
   results match the bench at speed 12, but it is a debug path, not a shipping one.
 
 ## Recently fixed
+
+- **The wind field had no storm-scale structure.** It existed and was correct in form, but
+  trilinear semi-Lagrangian advection was diffusing it to the ambient sounding: the horizontal
+  standard deviation of `u` was 0.9-2.4 m/s against a 12-29 m/s mean, and the resolved peak updraft
+  was 17 m/s against the cell model's 42. Replaced with clamped MacCormack advection, which lifted
+  peak `vy` by 46-53 % and the horizontal spread by ~40 %. See
+  [physics-realism.md](physics-realism.md).
+- **Precipitation had no bands.** Sedimentation was purely vertical, which removes the
+  differential-sedimentation mechanism that sorts hydrometeors by fall speed along the
+  storm-relative wind -- the documented cause of the hail/first-rain / heavy-rain /
+  trailing-stratiform structure. Each category now falls along its own slanted path, distributed
+  bilinearly. Same document.
 
 - **Clouds formed fixed, extruded-looking structures.** The detail branch was gated on
   `transmittance < 0.35`, which excluded the opaque near face — the part that forms the silhouette
